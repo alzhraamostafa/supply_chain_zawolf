@@ -71,6 +71,10 @@ class QuoteStore:
         except sqlite3.IntegrityError as exc:
             raise ValueError(f"quote could not be stored: {exc}") from exc
 
+    def count(self) -> int:
+        with self._lock:
+            return self.con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0]
+        
     def _all(self) -> list[Quote]:
         with self._lock:
             rows = self.con.execute(
