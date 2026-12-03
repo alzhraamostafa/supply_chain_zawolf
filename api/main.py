@@ -9,6 +9,7 @@ from common.access import AccessDenied, Principal
 from common.approval import ApprovalError
 from common.sandbox import is_sandbox
 from .delivery_service import DeliveryService
+from .metrics_service import MetricsService
 from .service import ApiService, Forbidden, NotFound, Unavailable
 
 
@@ -81,6 +82,7 @@ def create_app(service: ApiService | None = None) -> FastAPI:
     svc = service or ApiService(os.environ.get("AUDIT_DB_PATH", "audit.db"),
                                 os.environ.get("PLANT_DB_PATH"))
     delivery = DeliveryService(svc.audit, svc.plant_db_path)
+    metrics = MetricsService(svc)
     app = FastAPI(title="Supply Chain Platform API", version="0.2.0")
     
 
@@ -124,4 +126,8 @@ def create_app(service: ApiService | None = None) -> FastAPI:
     def delivery_assess(body: DeliveryIn, who: Principal = Depends(get_principal)):
         return call(delivery.assess, who, [s.model_dump() for s in body.shipments], body.today)
 
+    @app.get("/metrics")
+    def platform_metrics(who: Principal = Depends(get_principal)):
+        return call(metrics.collect, who)
+    
     return app

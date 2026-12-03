@@ -78,6 +78,15 @@ class ApprovalWorkflow:
                 "FROM approval_requests WHERE id = ?", (request_id,)).fetchone()
         return ApprovalRequest(*row) if row else None
 
+
+    def counts(self) -> dict:
+        """Number of requests per status (always has all three keys)."""
+        with self._lock:
+            rows = self.con.execute("SELECT status, COUNT(*) FROM approval_requests GROUP BY status").fetchall()
+        result = {"pending": 0, "approved": 0, "rejected": 0}
+        result.update(dict(rows))
+        return result
+    
     def submit(self, maker: str, action: str, amount_egp: float) -> ApprovalRequest:
         if not maker or not action:
             raise ValueError("maker and action are required")
