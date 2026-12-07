@@ -24,7 +24,10 @@ SIDE = ["delayed", "exception"]
 CARRIERS = ["Aramex", "DHL", "FedEx", "UPS", "Bosta", "Egypt Post", "SMSA", "J&T", "Mylerz", "R2S"]
 
 
-class TrackingError(Exception):
+ALIASES = {"confirmed_by_supplier": "acknowledged", "confirmed": "acknowledged"}   # v3 names -> stored names
+
+
+class TrackingError(wf.WorkflowError):
     pass
 
 
@@ -67,9 +70,13 @@ def received_so_far(con, po_id) -> dict:
 
 
 def record(con, po_id, status, actor, at=None, source="manual", carrier=None, tracking_number=None, eta=None,
-           note=None, shipped: dict | None = None, receive_location=None) -> int:
+           note=None, shipped: dict | None = None, receive_location=None, confirmed: dict | None = None,
+           line_etas: dict | None = None) -> int:
     """shipped = {po_line_id: qty}; for 'shipped' the default is everything not shipped yet.
+    confirmed = {po_line_id: qty the supplier confirmed}; line_etas = {po_line_id: 'YYYY-MM-DD'}.
+    eta: new ETA for every open line. With status acknowledged / confirmed_by_supplier the eta is also the promised date.
     receive_location: with status 'delivered', also posts a goods receipt of the shipped quantity."""
+    status = ALIASES.get(status, status)
     if status not in CHAIN + SIDE:
         raise TrackingError(f"unknown status {status}; use one of {CHAIN + SIDE}")
     po = _po(con, po_id)
@@ -96,12 +103,24 @@ def record(con, po_id, status, actor, at=None, source="manual", carrier=None, tr
         for line_id, qty in ship_plan.items():
             con.execute("INSERT INTO ext_shipment_lines(event_id,purchase_order_line_id,qty_base_units) VALUES (?,?,?)",
                         (ev, line_id, qty))
+        bad = [k for k in list(confirmed or {}) + list(line_etas or {}) if k not in lines]
+        if bad:
+            raise TrackingError(f"lines {bad} are not on {po['po_number']}")
+        if eta:
+            wf.set_po_line_status(con, po_id, actor, current_eta=eta,
+                                  promised_date=eta if status == "acknowledged" else None)
+        for k, d in (line_etas or {}).items():
+            wf.set_po_line_status(con, po_id, actor, line_id=k, current_eta=d,
+                                  promised_date=d if status == "acknowledged" else None)
+        for k, q in (confirmed or {}).items():
+            wf.set_po_line_status(con, po_id, actor, line_id=k, confirmed_qty=int(q))
     if status == "delivered" and receive_location is not None and po["status"] in ("sent", "partially_received"):
         sh, rc = shipped_so_far(con, po_id), received_so_far(con, po_id)
-        accepted = {k: sh[k] - rc.get(k, 0) for k in sh if sh[k] - rc.get(k, 0) > 0} if sh else None
+        cap = {k: l["quantity_base_units"] - rc.get(k, 0) for k, l in lines.items()}        # never above what is open
+        accepted = {k: min(sh[k] - rc.get(k, 0), cap[k]) for k in sh if min(sh[k] - rc.get(k, 0), cap[k]) > 0} if sh else None
         if accepted is None or accepted:
             wf.receive_purchase_order(con, po_id, receive_location, actor, accepted=accepted,
-                                      delivery_ref=tracking_number or f"DELIVERY-EV{ev}")
+                                      delivery_ref=tracking_number or f"DELIVERY-EV{ev}", received_on=at)
     return ev
 
 
@@ -331,3 +350,125 @@ def refresh_from_carriers(con, env_id, carriers_cfg: dict, actor="carrier_api") 
                        tracking_number=t["tracking_number"], note=e.get("note"))
                 n += 1
     return n
+
+
+
+# ------------------------------------------------------------------ v3: deliveries view, late / at-risk alerts
+STATUS_VIEW = {"sent": "sent", "acknowledged": "confirmed_by_supplier", "in_production": "confirmed_by_supplier",
+               "shipped": "shipped", "in_transit": "in_transit", "out_for_delivery": "in_transit",
+               "delivered": "in_transit", "delayed": "delayed", "exception": "delayed"}
+
+
+def line_status(con, po_id) -> list[dict]:
+    """Per PO line: ordered, confirmed, received, remaining, promised date and current ETA."""
+    rows = con.execute("""SELECT l.purchase_order_line_id, l.stock_item_id, l.material_reference, l.quantity_base_units,
+                                 l.base_unit_snapshot, l.expected_delivery_date, s.confirmed_qty, s.promised_date,
+                                 s.current_eta
+                          FROM purchase_order_lines l LEFT JOIN ext_po_line_status s USING(purchase_order_line_id)
+                          WHERE l.purchase_order_id=? ORDER BY l.line_number""", (po_id,)).fetchall()
+    rc, sh = received_so_far(con, po_id), shipped_so_far(con, po_id)
+    out = []
+    for r in rows:
+        k = r["purchase_order_line_id"]
+        out.append(dict(po_line_id=k, stock_item_id=r["stock_item_id"],
+                        material=r["material_reference"].removeprefix("MAT:"), unit=r["base_unit_snapshot"],
+                        ordered_qty=r["quantity_base_units"], confirmed_qty=r["confirmed_qty"],
+                        shipped_qty=sh.get(k, 0), received_qty=rc.get(k, 0),
+                        remaining_qty=r["quantity_base_units"] - rc.get(k, 0),
+                        promised_date=r["promised_date"] or r["expected_delivery_date"],
+                        current_eta=r["current_eta"] or r["promised_date"] or r["expected_delivery_date"]))
+    return out
+
+
+def delivery_view(con, po_id, today: str, assess: dict | None = None) -> dict:
+    """assess = {material: planning Assessment}; gives the stockout date to judge 'at risk'.
+    late    = today > current ETA and the line is not fully received
+    at risk = current ETA > the material's stockout date and the line is not fully received"""
+    po = _po(con, po_id)
+    last = con.execute("SELECT status FROM ext_shipment_events WHERE purchase_order_id=? ORDER BY event_at_utc DESC, "
+                       "event_id DESC LIMIT 1", (po_id,)).fetchone()
+    lines = line_status(con, po_id)
+    for l in lines:
+        a = (assess or {}).get(l["material"])
+        l["stockout_date"] = getattr(a, "stockout_date", None)
+        l["days_of_cover_left"] = (None if l["stockout_date"] is None else
+                                   (date.fromisoformat(l["stockout_date"]) - date.fromisoformat(today)).days)
+        open_ = l["remaining_qty"] > 0 and po["status"] not in ("cancelled", "received", "draft")
+        l["days_late"] = max(0, (date.fromisoformat(today) - date.fromisoformat(l["current_eta"])).days) \
+            if open_ and l["current_eta"] else 0
+        l["late"] = open_ and l["days_late"] > 0
+        l["at_risk"] = bool(open_ and l["stockout_date"] and l["current_eta"] and l["current_eta"] > l["stockout_date"])
+        l["eta_vs_promised_days"] = (None if not (l["current_eta"] and l["promised_date"]) else
+                                     (date.fromisoformat(l["current_eta"]) - date.fromisoformat(l["promised_date"])).days)
+    late, risk = any(l["late"] for l in lines), any(l["at_risk"] for l in lines)
+    if po["status"] in ("draft", "approved", "cancelled", "received"):
+        st = po["status"]
+    elif po["status"] == "partially_received":
+        st = "partially_received"
+    else:
+        st = STATUS_VIEW.get(last[0] if last else "sent", "sent")
+    if late and st not in ("draft", "approved", "cancelled", "received"):
+        st = "delayed"
+    t = timeline(con, po_id, today)
+    return dict(po_id=po_id, po_number=po["po_number"], supplier_id=po["supplier_id"], po_status=po["status"],
+                tracking_status=st, late=late, at_risk=risk, sent_at=t["sent_at"], carrier=t["carrier"],
+                tracking_ref=t["tracking_number"], lines=lines,
+                updates=[dict(status=e["status"], at=e["event_at_utc"], eta=e["eta_date"], carrier=e["carrier"],
+                              tracking_ref=e["tracking_number"], note=e["note"], entered_by=e["actor"],
+                              created_at=e["recorded_at_utc"]) for e in t["events"]])
+
+
+def deliveries(con, env_id, today, assess=None, include_closed=False) -> list[dict]:
+    st = ("draft", "approved", "sent", "partially_received", "received", "cancelled") if include_closed else \
+        ("approved", "sent", "partially_received")
+    ids = [r[0] for r in con.execute(f"SELECT purchase_order_id FROM purchase_orders WHERE environment_id=? AND status IN "
+                                     f"({','.join('?' * len(st))}) ORDER BY purchase_order_id", (env_id, *st))]
+    return [delivery_view(con, i, today, assess) for i in ids]
+
+
+def delivery_alerts(views: list[dict], today: str, options: dict | None = None, expedite_window_days=7) -> list[dict]:
+    """One alert per late or at-risk PO line, with a deterministic suggestion.
+    options = {material: [dict(supplier_id, lead_days)]} (planning.supplier_options)."""
+    out = []
+    for v in views:
+        confirmed = v["tracking_status"] not in ("sent", "approved", "draft") or any(
+            u["status"] == "acknowledged" for u in v["updates"])
+        for l in v["lines"]:
+            if not (l["late"] or l["at_risk"]):
+                continue
+            cover = l["days_of_cover_left"]
+            gap = (None if not (l["at_risk"] and l["stockout_date"]) else
+                   (date.fromisoformat(l["current_eta"]) - date.fromisoformat(l["stockout_date"])).days)
+            alts = [o for o in (options or {}).get(l["material"], []) if o["supplier_id"] != v["supplier_id"]]
+            fast = sorted((o for o in alts if cover is not None and o["lead_days"] <= cover), key=lambda o: o["lead_days"])
+            if l["at_risk"] and fast:
+                suggestion = (f"order the shortfall from {fast[0]['supplier_id']} (lead about {fast[0]['lead_days']:.0f} days, "
+                              f"arrives before the stockout on {l['stockout_date']})")
+            elif l["at_risk"] and gap is not None and gap <= expedite_window_days:
+                suggestion = (f"ask {v['supplier_id']} to expedite or ship part of the order now: ETA is {gap} day(s) "
+                              f"after the stockout")
+            elif l["at_risk"]:
+                suggestion = (f"expedite with {v['supplier_id']} and look for another supplier: no known supplier can "
+                              f"deliver before {l['stockout_date']}")
+            elif not confirmed:
+                suggestion = f"call {v['supplier_id']}: the order is past its ETA and was never confirmed"
+            else:
+                suggestion = f"call {v['supplier_id']} for a new delivery date"
+            severity = "critical" if l["at_risk"] else "warning"
+            out.append(dict(kind="at_risk" if l["at_risk"] else "late", severity=severity, po_id=v["po_id"],
+                            po_number=v["po_number"], supplier_id=v["supplier_id"], material=l["material"],
+                            po_line_id=l["po_line_id"], remaining_qty=l["remaining_qty"], unit=l["unit"],
+                            current_eta=l["current_eta"], promised_date=l["promised_date"], days_late=l["days_late"],
+                            stockout_date=l["stockout_date"], days_of_cover_left=cover, eta_after_stockout_days=gap,
+                            suggestion=suggestion,
+                            message=(f"{l['material']} on {v['po_number']} ({v['supplier_id']}): "
+                                     + (f"{l['days_late']} day(s) late (ETA {l['current_eta']}). " if l["late"] else
+                                        f"ETA {l['current_eta']}. ")
+                                     + (f"Arrives {gap} day(s) after the planned stockout on {l['stockout_date']}. "
+                                        if l["at_risk"] else "")
+                                     + (f"{cover} day(s) of cover left. " if cover is not None and cover > 0 else
+                                        "" if l["at_risk"] or cover is None else
+                                        f"Planned stockout date {l['stockout_date']} has passed. ")
+                                     + ("Stock unknown. " if cover is None else "")
+                                     + f"Suggestion: {suggestion}.")))
+    return out

@@ -80,6 +80,21 @@ class Mailer:
         self._log(con, kind, ref, "manual", where, subject, body, "manual", path)
         return path
 
+    log = _log
+
+    def simulate(self, con, kind, ref, channel, to, subject, body) -> str:
+        """Never transmits, whatever the mode: written to outbox/ and logged as dry_run."""
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = self.from_addr, to or "undisclosed", subject
+        msg.set_content(body)
+        path = self._write_eml(msg, ref)
+        self._log(con, kind, ref, channel, to, subject, body, "dry_run", path)
+        return path
+
+    def log_link(self, con, kind, ref, channel, to, subject, body, link) -> None:
+        """mailto / wa.me link handed to a person: nothing was transmitted by the agent."""
+        self._log(con, kind, ref, f"{channel}_link", to, subject, body, "manual", error=None, path=link[:500])
+
     def post_webhook(self, con, kind, ref, url, payload: dict) -> str:
         body = json.dumps(payload, ensure_ascii=False)
         if not self.live or not url:

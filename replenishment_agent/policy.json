@@ -7,11 +7,26 @@
   "apply_scrap_allowance": true,
   "autonomy_level": 1,
   "rfq_max_suppliers_per_material": 3,
+  "rfq_followup_days": 5,
+  "quote_max_age_days": 30,
   "use_observed_lead_times": true,
-  "observed_lead_min_orders": 3,
+  "actual_lead_weight": 1.0,
+  "new_supplier_lead_sd_fraction": 0.25,
+  "expedite_window_days": 7,
+  "sourcing_rfq_weeks": 4,
+  "sourcing_needed_days": 21,
   "approval_bands_egp": [
-    {"max": 100000,  "role": "buyer"},
-    {"max": 1000000, "role": "procurement_manager"},
-    {"max": null,    "role": "finance_director"}
+    {
+      "max": 100000,
+      "role": "buyer"
+    },
+    {
+      "max": 1000000,
+      "role": "procurement_manager"
+    },
+    {
+      "max": null,
+      "role": "finance_director"
+    }
   ]
 }

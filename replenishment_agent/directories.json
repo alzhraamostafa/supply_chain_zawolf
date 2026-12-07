@@ -1,0 +1,37 @@
+{
+  "_note": "Business directories the agent may read to find companies. Each one stays OFF (enabled=false) until a person has read that site's terms of use and confirmed that reading listings and contacting companies is allowed. robots.txt is always respected. profile_link_pattern: a regular expression that matches the links from a search / sector page to one company's page. name_selector / products_selector: optional CSS selectors (right click > Inspect in the browser). If a site blocks automated reading (yellowpages.com.eg answered 403 to an automated request on 2026-11-29), copy the list into a CSV and use the import instead.",
+  "yellowpages_eg": {
+    "_site": "https://yellowpages.com.eg  (robots.txt allows /ar/search and /ar/profile/ pages; terms of use NOT checked: the site refused automated access)",
+    "enabled": false,
+    "domain": "yellowpages.com.eg",
+    "profile_link_pattern": "/(ar|en)/profile/",
+    "name_selector": "",
+    "products_selector": "",
+    "render": "static",
+    "max_pages": 3,
+    "max_companies_per_page": 30,
+    "delay_seconds": 5.0
+  },
+  "alfehris": {
+    "_site": "https://www.alfehris.com  (robots.txt allows search, sector and company pages; no terms-of-use page found, check /privacy)",
+    "enabled": false,
+    "domain": "alfehris.com",
+    "profile_link_pattern": "FILL_IN: open a company page and copy the part of its URL that all company pages share",
+    "name_selector": "",
+    "products_selector": "",
+    "render": "browser",
+    "max_pages": 3,
+    "max_companies_per_page": 30,
+    "delay_seconds": 5.0
+  },
+  "demo_directory": {
+    "_site": "offline demo pages in demo/directory (invented companies)",
+    "enabled": true,
+    "domain": "",
+    "profile_link_pattern": "company-",
+    "render": "static",
+    "max_pages": 2,
+    "max_companies_per_page": 30,
+    "delay_seconds": 0
+  }
+}

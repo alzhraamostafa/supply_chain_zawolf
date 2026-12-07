@@ -2,7 +2,58 @@
 
 They live next to the simulation tables (prefix ext_) and never modify the sealed history tables.
 Created with CREATE TABLE IF NOT EXISTS, so calling ensure_schema() on every start is safe.
+v2 databases are migrated to v3 once (migrate_rfq_tables), and the migration is safe to run twice.
 """
+from db import tx
+
+
+RFQ_TABLES = {
+    "ext_rfqs": """
+CREATE TABLE IF NOT EXISTS {name}(
+    rfq_id              INTEGER PRIMARY KEY,
+    rfq_number          TEXT NOT NULL UNIQUE,
+    environment_id      INTEGER NOT NULL,
+    purchase_request_id INTEGER REFERENCES purchase_requests(purchase_request_id),   -- NULL: sourcing RFQ
+    supplier_id         TEXT NOT NULL,          -- suppliers.supplier_id, or ext_companies.company_id (CO-...)
+    channel             TEXT NOT NULL CHECK(channel IN ('email','whatsapp','web_form','manual')),
+    recipient           TEXT,
+    language            TEXT NOT NULL CHECK(language IN ('en','ar')),
+    subject             TEXT NOT NULL,          -- the version that is sent (in `language`)
+    body                TEXT NOT NULL,
+    subject_en          TEXT, body_en TEXT, subject_ar TEXT, body_ar TEXT,
+    body_source         TEXT NOT NULL,
+    purpose             TEXT NOT NULL DEFAULT 'replenishment' CHECK(purpose IN ('replenishment','sourcing','reminder')),
+    reminder_of         INTEGER REFERENCES ext_rfqs(rfq_id),
+    status              TEXT NOT NULL CHECK(status IN ('draft','pending_approval','approved','sent','quote_received',
+                                                       'no_response','declined','cancelled')),
+    created_by          TEXT NOT NULL,
+    created_at_utc      TEXT NOT NULL,
+    reply_due_date      TEXT,
+    message_hash        TEXT,                   -- sha256 of what would be sent, recomputed on every edit
+    approved_by         TEXT,
+    approved_at_utc     TEXT,
+    approved_hash       TEXT,                   -- message_hash at approval; send refuses if they differ
+    sent_by             TEXT,
+    sent_at_utc         TEXT,
+    send_mode           TEXT CHECK(send_mode IS NULL OR send_mode IN ('simulated','mailto','smtp','manual')),
+    sent_to             TEXT,
+    updated_by          TEXT,
+    updated_at_utc      TEXT
+);""",
+    "ext_rfq_lines": """
+CREATE TABLE IF NOT EXISTS {name}(
+    rfq_line_id         INTEGER PRIMARY KEY,
+    rfq_id              INTEGER NOT NULL REFERENCES ext_rfqs(rfq_id),
+    purchase_request_line_id INTEGER REFERENCES purchase_request_lines(purchase_request_line_id),  -- NULL: sourcing
+    stock_item_id       INTEGER NOT NULL REFERENCES stock_items(stock_item_id),
+    material            TEXT NOT NULL,
+    unit                TEXT NOT NULL,
+    qty_base_units      INTEGER NOT NULL,
+    needed_by           TEXT NOT NULL,
+    supplier_product_name TEXT,
+    supplier_product_code TEXT
+);""",
+}
 
 SCHEMA = """
 -- products found on supplier websites, matched to our materials (a human confirms each match)
@@ -30,34 +81,7 @@ CREATE TABLE IF NOT EXISTS ext_supplier_contacts_found(
     UNIQUE(supplier_id, kind, value)
 );
 
--- request for quotation sent to one supplier for some lines of a purchase request
-CREATE TABLE IF NOT EXISTS ext_rfqs(
-    rfq_id              INTEGER PRIMARY KEY,
-    rfq_number          TEXT NOT NULL UNIQUE,
-    environment_id      INTEGER NOT NULL,
-    purchase_request_id INTEGER NOT NULL REFERENCES purchase_requests(purchase_request_id),
-    supplier_id         TEXT NOT NULL REFERENCES suppliers(supplier_id),
-    channel             TEXT NOT NULL CHECK(channel IN ('email','web_form','manual')),
-    recipient           TEXT,
-    language            TEXT NOT NULL,
-    subject             TEXT NOT NULL,
-    body                TEXT NOT NULL,
-    body_source         TEXT NOT NULL,
-    status              TEXT NOT NULL CHECK(status IN ('draft','approved','sent','quoted','declined','cancelled')),
-    created_by          TEXT NOT NULL,
-    created_at_utc      TEXT NOT NULL,
-    reply_due_date      TEXT
-);
-CREATE TABLE IF NOT EXISTS ext_rfq_lines(
-    rfq_line_id         INTEGER PRIMARY KEY,
-    rfq_id              INTEGER NOT NULL REFERENCES ext_rfqs(rfq_id),
-    purchase_request_line_id INTEGER NOT NULL REFERENCES purchase_request_lines(purchase_request_line_id),
-    stock_item_id       INTEGER NOT NULL REFERENCES stock_items(stock_item_id),
-    material            TEXT NOT NULL,
-    unit                TEXT NOT NULL,
-    qty_base_units      INTEGER NOT NULL,
-    needed_by           TEXT NOT NULL
-);
+-- ext_rfqs and ext_rfq_lines: see RFQ_TABLES above (also used to migrate v2 databases)
 CREATE TABLE IF NOT EXISTS ext_rfq_events(
     event_id        INTEGER PRIMARY KEY,
     rfq_id          INTEGER NOT NULL REFERENCES ext_rfqs(rfq_id),
@@ -149,18 +173,169 @@ CREATE TABLE IF NOT EXISTS ext_inbox_seen(
     handled_as      TEXT NOT NULL,
     seen_at_utc     TEXT NOT NULL
 );
+
+-- v3: supplier contacts a PERSON entered and verified (preferred over suppliers_contacts.json)
+CREATE TABLE IF NOT EXISTS ext_supplier_contacts(
+    contact_id      INTEGER PRIMARY KEY,
+    environment_id  INTEGER NOT NULL,
+    supplier_id     TEXT NOT NULL REFERENCES suppliers(supplier_id),
+    channel         TEXT NOT NULL CHECK(channel IN ('email','whatsapp','web_form')),
+    address         TEXT NOT NULL,
+    language        TEXT NOT NULL CHECK(language IN ('en','ar')),
+    active          INTEGER NOT NULL DEFAULT 1,
+    verified_by     TEXT NOT NULL,
+    verified_at_utc TEXT NOT NULL,
+    created_by      TEXT NOT NULL,
+    created_at_utc  TEXT NOT NULL,
+    UNIQUE(environment_id, supplier_id, channel, address)
+);
+
+-- v3: per PO line, what the supplier confirmed and when it is now expected (PO lines themselves are frozen)
+CREATE TABLE IF NOT EXISTS ext_po_line_status(
+    purchase_order_line_id INTEGER PRIMARY KEY REFERENCES purchase_order_lines(purchase_order_line_id),
+    purchase_order_id      INTEGER NOT NULL REFERENCES purchase_orders(purchase_order_id),
+    environment_id         INTEGER NOT NULL,
+    confirmed_qty          INTEGER CHECK(confirmed_qty IS NULL OR confirmed_qty >= 0),
+    promised_date          TEXT,
+    current_eta            TEXT,
+    updated_by             TEXT NOT NULL,
+    updated_at_utc         TEXT NOT NULL
+);
+
+-- v3: companies found in business directories / imported lists that may sell our materials. NOT registered
+-- suppliers (the suppliers master is sealed): they can receive RFQs; ordering from one needs it added to the master.
+CREATE TABLE IF NOT EXISTS ext_companies(
+    company_id      TEXT PRIMARY KEY,               -- CO-00001
+    environment_id  INTEGER NOT NULL,
+    name            TEXT NOT NULL,
+    city            TEXT,
+    category        TEXT,
+    products        TEXT,                           -- what they say they sell (free text), used for matching
+    phone           TEXT,
+    whatsapp        TEXT,                           -- +20... (Egyptian mobiles are WhatsApp candidates)
+    email           TEXT,
+    website         TEXT,
+    form_url        TEXT,
+    source          TEXT NOT NULL,                  -- csv | directory name | manual
+    source_url      TEXT,
+    status          TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','do_not_contact','rejected')),
+    added_by        TEXT NOT NULL,
+    added_at_utc    TEXT NOT NULL,
+    updated_by      TEXT,
+    updated_at_utc  TEXT,
+    UNIQUE(environment_id, name)
+);
+
+-- v3: business date of each goods receipt (the ledger itself only accepts real, non-backdated times)
+CREATE TABLE IF NOT EXISTS ext_receipt_dates(
+    goods_receipt_id   INTEGER PRIMARY KEY REFERENCES goods_receipts(goods_receipt_id),
+    purchase_order_id  INTEGER NOT NULL REFERENCES purchase_orders(purchase_order_id),
+    receipt_date       TEXT NOT NULL,
+    partial            INTEGER NOT NULL,
+    recorded_by        TEXT NOT NULL,
+    recorded_at_utc    TEXT NOT NULL
+);
+
+-- v3: measured lead time per received PO line (receipt date - sent date), fed back into planning
+CREATE TABLE IF NOT EXISTS ext_actual_lead_times(
+    lead_time_id           INTEGER PRIMARY KEY,
+    environment_id         INTEGER NOT NULL,
+    purchase_order_id      INTEGER NOT NULL REFERENCES purchase_orders(purchase_order_id),
+    purchase_order_line_id INTEGER NOT NULL UNIQUE REFERENCES purchase_order_lines(purchase_order_line_id),
+    supplier_id            TEXT NOT NULL,
+    material               TEXT NOT NULL,
+    sent_date              TEXT NOT NULL,
+    receipt_date           TEXT NOT NULL,
+    lead_days              INTEGER NOT NULL CHECK(lead_days >= 0),
+    recorded_by            TEXT NOT NULL,
+    recorded_at_utc        TEXT NOT NULL
+);
 """
 
 
 ADDED_COLUMNS = {   # columns added after the first release: added to existing databases on start
     "ext_rfq_lines": {"supplier_product_name": "TEXT", "supplier_product_code": "TEXT"},
+    "ext_rfq_events": {"old_status": "TEXT"},
+    "ext_quotes": {"environment_id": "INTEGER", "source_note": "TEXT"},
+    "ext_quote_lines": {"promised_delivery_date": "TEXT"},
+    "ext_companies": {"verified_by": "TEXT", "verified_at_utc": "TEXT"},
 }
 
 
+def _table_sql(con, name):
+    row = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+    return row[0] if row else None
+
+
+def _cols(con, name):
+    return [r[1] for r in con.execute(f"PRAGMA table_info({name})")]
+
+
+def _rebuild(con, name, status_map=None):
+    """Copy a v2 table into its v3 definition (SQLite cannot change a CHECK constraint in place)."""
+    tmp = f"{name}__v3"
+    con.execute(f"DROP TABLE IF EXISTS {tmp}")
+    con.execute(RFQ_TABLES[name].replace("{name}", tmp))
+    new = set(_cols(con, tmp))
+    common = [c for c in _cols(con, name) if c in new]
+    select = [(f"CASE status {' '.join(f'WHEN {a!r} THEN {b!r}' for a, b in status_map.items())} ELSE status END"
+               if status_map and c == "status" else c) for c in common]
+    con.execute(f"INSERT INTO {tmp}({','.join(common)}) SELECT {','.join(select)} FROM {name}")
+    con.execute(f"DROP TABLE {name}")
+    con.execute(f"ALTER TABLE {tmp} RENAME TO {name}")
+
+
+def migrate_rfq_tables(con) -> list[str]:
+    """v2 -> v3. Safe to run any number of times: does nothing once the tables are v3."""
+    rfqs, lines = _table_sql(con, "ext_rfqs"), _table_sql(con, "ext_rfq_lines")
+    todo = []
+    if rfqs and "pending_approval" not in rfqs:
+        todo.append("ext_rfqs")
+    if lines and "purchase_request_line_id INTEGER NOT NULL" in lines:
+        todo.append("ext_rfq_lines")
+    if not todo:
+        return []
+    import workflow as wf                       # lazy: workflow does not import store
+    before = len(con.execute("PRAGMA foreign_key_check").fetchall())
+    con.execute("PRAGMA foreign_keys=OFF")      # only possible outside a transaction
+    try:
+        with tx(con):
+            if "ext_rfqs" in todo:
+                _rebuild(con, "ext_rfqs", {"quoted": "quote_received"})
+                con.execute("UPDATE ext_rfqs SET subject_en=subject, body_en=body WHERE language='en' AND body_en IS NULL")
+                con.execute("UPDATE ext_rfqs SET subject_ar=subject, body_ar=body WHERE language='ar' AND body_ar IS NULL")
+                for r in con.execute("SELECT * FROM ext_rfqs").fetchall():
+                    h = wf.rfq_message_hash(r)
+                    ev = con.execute("SELECT actor, event_at_utc FROM ext_rfq_events WHERE rfq_id=? AND new_status="
+                                     "'approved' ORDER BY event_id DESC LIMIT 1", (r["rfq_id"],)).fetchone()
+                    snt = con.execute("SELECT actor, event_at_utc FROM ext_rfq_events WHERE rfq_id=? AND new_status="
+                                      "'sent' ORDER BY event_id LIMIT 1", (r["rfq_id"],)).fetchone()
+                    # v2 approvals are taken at face value: the text could not be edited in v2
+                    con.execute("UPDATE ext_rfqs SET message_hash=?, approved_by=?, approved_at_utc=?, approved_hash=?, "
+                                "sent_by=?, sent_at_utc=?, send_mode=? WHERE rfq_id=?",
+                                (h, ev[0] if ev else None, ev[1] if ev else None, h if ev else None,
+                                 snt[0] if snt else None, snt[1] if snt else None, "simulated" if snt else None,
+                                 r["rfq_id"]))
+            if "ext_rfq_lines" in todo:
+                _rebuild(con, "ext_rfq_lines")
+            after = con.execute("PRAGMA foreign_key_check").fetchall()
+            if len(after) > before:                     # refuse only problems the migration itself created
+                raise RuntimeError(f"RFQ migration broke foreign keys: {[tuple(b) for b in after[:5]]}")
+    finally:
+        con.execute("PRAGMA foreign_keys=ON")
+    return todo
+
+
 def ensure_schema(con):
+    for name, ddl in RFQ_TABLES.items():          # fresh databases get v3 directly
+        if _table_sql(con, name) is None:
+            con.executescript(ddl.replace("{name}", name))
     con.executescript(SCHEMA)
     for table, cols in ADDED_COLUMNS.items():
-        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        have = set(_cols(con, table))
         for col, typ in cols.items():
             if col not in have:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+    migrate_rfq_tables(con)
+    con.execute("UPDATE ext_quotes SET environment_id=(SELECT environment_id FROM ext_rfqs r WHERE r.rfq_id=ext_quotes.rfq_id)"
+                " WHERE environment_id IS NULL")

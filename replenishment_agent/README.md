@@ -19,8 +19,11 @@ Autonomy level 1: the agent PREPARES. A human approves. "Send" is simulated. Num
 ```
 python -m venv .venv && .venv\Scripts\activate        (Mac/Linux: source .venv/bin/activate)
 pip install -r requirements.txt
-python run_demo.py --db smart_supply_chain_simulation_v5_recovered_review1.db     # whole flow, 8 steps
+python run_demo.py --db smart_supply_chain_simulation_v5_recovered_review1.db     # whole flow, 12 steps
+pytest tests -q                                                                    # 65 tests
 ```
+On this PC a ready environment exists: `C:\Users\moham\.venvs\replenishment_agent\Scripts\python.exe`
+(Anaconda's packages + FastAPI; kept outside OneDrive so it is not synced).
 `sample_output.txt` is the output of that demo. `HANDOVER.md` lists what is done, what to confirm and what is next.
 
 ## Run step by step (always on a COPY of the database)
@@ -34,7 +37,9 @@ python agent.py --db work.db po-approve --po 10 --by finance_checker
 python agent.py --db work.db po-send --po 10 --by finance_checker    # SIMULATED
 pytest tests -q
 ```
-Optional LLM rephrasing: set `ANTHROPIC_API_KEY` (and `CLAUDE_MODEL`). Without it the template is used.
+Optional AI (Gemini): `set GEMINI_API_KEY=...` and optionally `set GEMINI_MODEL=...` (default gemini-3.8-flash,
+fallback gemini-3.5-flash-lite), then `python agent.py --db work.db llm-check`. Without a key the templates are used.
+The AI may only rephrase letters and help read replies; numbers are guarded and quotes need a person (see `llm.py`).
 
 ## The logic
 ```
@@ -104,6 +109,37 @@ Going live: fill `suppliers_contacts.json`, set SMTP/IMAP hosts in `messaging.js
 environment (`AGENT_SMTP_PASSWORD`, `AGENT_IMAP_PASSWORD`, optional `AGENT_ALERT_WEBHOOK`, `AGENT_TELEGRAM_TOKEN`),
 then set `"mode": "live"` (or `AGENT_SEND_MODE=live`). Schedule `watch` with Windows Task Scheduler.
 
+## v3: permission-gated RFQs, asking every company, delivery tracking, JSON API
+```
+alert -> RFQ drafts (en + ar, no prices) -> a person approves -> send (simulated | mailto/WhatsApp link | SMTP)
+      -> supplier reply typed in as a quote -> newest valid quote overrides history in planning
+      -> PO -> confirmed / shipped / ETA updates -> late + at-risk alerts with a suggestion
+      -> partial / full goods receipt -> measured lead time blended into safety stock
+```
+| File | Job |
+|---|---|
+| `api.py` | FastAPI JSON API for the website team; `uvicorn api:app` with `AGENT_DB=<copy>.db`; docs at `/docs`; `API.md` |
+| `static/index.html` | Bare test page for the API (Arabic shown right-to-left) |
+| `sender.py` | How an approved RFQ leaves: `send_mode` simulated / mailto / smtp, recipient allowlist, test-recipient override |
+| `companies.py` | Companies beyond the 10 suppliers: CSV import, business-directory reader (`directories.json`, off by default), matching to materials |
+| `workflow.py` | + RFQ state machine, approval gate, message hash, agent-never-approves, partial receipts, actual lead times, ETAs |
+| `planning.py` | + quotes override history, actual lead times blended into lead mean / sd, supply arriving after stockout not counted |
+
+```
+set AGENT_DB=work.db && uvicorn api:app --port 8000                        # API + test page on http://localhost:8000
+python agent.py --db work.db stock-set --material Carbomer_Ultrez_20 --qty 400 --by wael   # your own stock numbers (kg / pcs)
+python agent.py --db work.db stock                                         # stock table: red / amber / green
+python agent.py --db work.db discover --material Glycerin_BP_99.5          # Gemini + Google Search -> discovered\*.csv
+                                       # a person checks each row, writes their name in verified_by, then:
+python agent.py --db work.db company-import --file companies.csv --by sara  # imports only checked rows
+python agent.py --db work.db rfq-companies --material Glycerin_BP_99.5 --qty 500   # RFQ to every matching company
+python agent.py --db work.db rfq-approve-batch --rfq 9 10 11 --by omar
+python agent.py --db work.db rfq-send-batch --rfq 9 10 11 --by sara        # emails / WhatsApp links
+python agent.py --db work.db rfq-followups                                 # no reply -> no_response + reminder draft
+python agent.py --db work.db deliveries                                    # open POs, late / at-risk + suggestions
+python agent.py --db work.db receive --po 10 --by wael --line 30=500000    # partial goods receipt
+```
+
 ## Rules it enforces
 - Stock with no opening record is UNKNOWN, never zero.
 - Materials with no RFQ history are listed as "needs sourcing", never ordered.
@@ -112,7 +148,12 @@ then set `"mode": "live"` (or `AGENT_SEND_MODE=live`). Schedule `watch` with Win
 - Every row carries environment_id and an actor. History tables are never modified.
 - A website match, an RFQ and a supplier quote each need a person's confirmation; the agent cannot approve its own work.
 - Prices only come from supplier replies. An LLM may help read a reply, but any number it returns that is not in the reply rejects its answer.
-- Nothing is emailed or posted unless messaging mode is `live`.
+- Nothing is emailed or posted unless messaging mode is `live` (alerts, POs) / `send_mode` is `mailto` or `smtp` (RFQs).
+- An RFQ is sent only when approved, by a person other than its creator / editor, with the exact approved text
+  (message hash). An edit after approval voids it. One send per RFQ; a reminder is a new RFQ needing approval.
+- RFQ text never states a price, discount or commitment. SMTP only to `recipient_allowlist`; WhatsApp is always a
+  link a person presses Send on. Companies marked do_not_contact are never asked.
+- Partial receipts allowed, never more than is open. Supply arriving after the stockout date is not counted as cover.
 - Stock rises only by what the warehouse receives, which defaults to what the supplier says it shipped.
 
 ## Known limits (be honest about these in the meeting)

@@ -104,7 +104,7 @@ def test_rfq_maker_checker_and_dry_run_never_touches_smtp(ag, monkeypatch):
     with pytest.raises(rfq.RFQError):
         rfq.approve_rfq(ag.con, rid, ag.cfg.agent_actor)                                 # agent cannot self-approve
     rfq.approve_rfq(ag.con, rid, "buyer")
-    assert rfq.send_rfq(ag.con, rid, "buyer", Mailer(ag.cfg.messaging)) == "dry_run"
+    assert rfq.send_rfq(ag.con, rid, "buyer", Mailer(ag.cfg.messaging))["mode"] == "simulated"   # v3: returns what happened
     row = ag.con.execute("SELECT status, file_path FROM ext_outbox WHERE kind='rfq'").fetchone()
     assert row[0] == "dry_run" and os.path.exists(row[1])
     body = ag.con.execute("SELECT body FROM ext_rfqs WHERE rfq_id=?", (rid,)).fetchone()[0]

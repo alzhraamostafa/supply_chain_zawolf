@@ -17,6 +17,7 @@ class Config:
     db_path: str
     environment: str = "replenishment_demo"
     as_of: str | None = None            # None = last order date in the data
+    today: str | None = None            # business clock (sends, quotes, ETAs). None = env AGENT_TODAY, else as_of
     agent_actor: str = "replenishment_agent"
     policy: dict = field(default_factory=lambda: _load("policy.json"))
     aliases: dict = field(default_factory=lambda: _load("material_aliases.json"))

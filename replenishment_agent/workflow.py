@@ -6,18 +6,57 @@ Rules enforced here (the database enforces most of them too, with triggers):
   * maker != checker for purchase requests and purchase orders
   * a purchase order can only come from an APPROVED purchase request
   * "send" is simulated: status + audit event, nothing leaves the system
+  * RFQs (v3): draft -> pending_approval -> approved -> sent -> quote_received | no_response | declined | cancelled.
+    Approver != creator, the agent can never approve or send, a send needs the text to be unchanged since approval
+    (message hash), and a second send needs a new approval.
+  * goods receipts may be partial; stock rises only through ledger movements
 """
 from __future__ import annotations
 import hashlib, json
 from datetime import date, timedelta
 
-from db import now_utc, tx
+from db import business_ts, now_utc, tx
 
 OPEN_PO_STATUSES = ("draft", "approved", "sent", "partially_received")
 
 
 class WorkflowError(Exception):
-    pass
+    """A rule refused the action (wrong state). The API answers 409."""
+
+
+class NotAllowed(WorkflowError):
+    """The actor may not do this (maker = checker, agent approving, wrong role). The API answers 403."""
+
+
+class NotFound(WorkflowError):
+    """The API answers 404."""
+
+
+class InvalidInput(WorkflowError):
+    """Bad values (units, dates, quantities, forbidden text). The API answers 422."""
+
+
+# ------------------------------------------------------------ who may act
+AGENT_ACTORS = {"replenishment_agent"}          # ReplenishmentAgent adds its configured actor name
+ROLE_RANK = {"viewer": 0, "warehouse": 1, "buyer": 1, "procurement_manager": 2, "finance_director": 3}
+
+
+def require_human(by, action: str):
+    """Approvals and sends need a named person. The agent (or an empty name) is always refused."""
+    name = (by or "").strip()
+    if not name:
+        raise NotAllowed(f"{action}: a named person is required")
+    if name in AGENT_ACTORS:
+        raise NotAllowed(f"{action}: the agent ({name}) can prepare but never {action}")
+    return name
+
+
+def require_role(role, required: str, action: str):
+    """Approval bands (policy.json): the caller's role must rank at least as high as the band's role."""
+    if role is None:                              # command line: no role system, maker != checker still applies
+        return
+    if ROLE_RANK.get(role, -1) < ROLE_RANK.get(required, 99):
+        raise NotAllowed(f"{action} needs role {required} or higher; caller is {role}")
 
 
 # ------------------------------------------------------------ environment / master data
@@ -67,6 +106,29 @@ def ensure_opening(con, env_id, stock_item_id, location_id, actor):
                     " VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (stock_item_id, location_id, now_utc(), "opening", 0, "explicit zero opening",
                      "sandbox opening", actor, f"open:{env_id}:{stock_item_id}:{location_id}", env_id))
+
+
+def count_stock_down(con, env_id, stock_item_id, location_id, counted_qty: int, by, reason="physical stock count"):
+    """A person counted LESS than the ledger shows: one negative 'adjustment' movement for the difference.
+    The ledger only lets stock RISE through goods receipts, so a higher count is refused here."""
+    by = require_human(by, "count stock")
+    if counted_qty < 0:
+        raise InvalidInput("counted quantity cannot be negative")
+    have = stock_on_hand(con, env_id, stock_item_id, location_id)
+    if have is None:
+        raise WorkflowError("stock is UNKNOWN (no opening yet); it can only be set by a goods receipt")
+    delta = int(counted_qty) - int(have)
+    if delta > 0:
+        raise WorkflowError("stock can only rise through a goods receipt")
+    if delta == 0:
+        return 0
+    with tx(con):
+        con.execute("INSERT INTO inventory_movements(stock_item_id,location_id,occurred_at_utc,movement_kind,"
+                    "quantity_delta_base_units,reason,evidence_reference,actor_reference,idempotency_key,environment_id)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (stock_item_id, location_id, now_utc(), "adjustment", delta, reason, f"count by {by}", by,
+                     f"count:{env_id}:{stock_item_id}:{now_utc()}", env_id))
+    return delta
 
 
 def stock_on_hand(con, env_id, stock_item_id, location_id):
@@ -132,13 +194,14 @@ def create_purchase_request(con, env_id, rec_id, lines, actor) -> int:
 
 def decide_purchase_request(con, pr_id, approve: bool, by: str, note: str):
     """Human decision. The checker must be a different person from the maker."""
+    require_human(by, "approve")
     pr = con.execute("SELECT * FROM purchase_requests WHERE purchase_request_id=?", (pr_id,)).fetchone()
     if pr is None:
-        raise WorkflowError("purchase request not found")
+        raise NotFound("purchase request not found")
     if pr["status"] != "draft":
         raise WorkflowError(f"request already {pr['status']}")
     if by == pr["requested_by"]:
-        raise WorkflowError("maker and checker must be different people")
+        raise NotAllowed("maker and checker must be different people")
     status = "approved" if approve else "rejected"
     with tx(con):
         con.execute("UPDATE purchase_requests SET status=?,decision_note=?,decided_by=?,decided_at_utc=? "
@@ -194,21 +257,28 @@ def create_purchase_orders(con, pr_id, sourcing_by_stock_item: dict, as_of: str,
     return po_ids
 
 
-def _po_status_change(con, po_id, new_status, by, reason, allowed_from, checker_must_differ=False):
+def _po_status_change(con, po_id, new_status, by, reason, allowed_from, checker_must_differ=False, at=None):
+    if new_status in ("approved", "sent"):
+        require_human(by, "approve" if new_status == "approved" else "send")
     po = con.execute("SELECT * FROM purchase_orders WHERE purchase_order_id=?", (po_id,)).fetchone()
     if po is None:
-        raise WorkflowError("purchase order not found")
+        raise NotFound("purchase order not found")
     if po["status"] not in allowed_from:
         raise WorkflowError(f"purchase order is {po['status']}; expected {allowed_from}")
     if checker_must_differ:
         maker = con.execute("SELECT actor_reference FROM purchase_order_events WHERE purchase_order_id=? "
                             "AND new_status='draft' ORDER BY event_id LIMIT 1", (po_id,)).fetchone()[0]
         if by == maker:
-            raise WorkflowError("maker and checker must be different people")
+            raise NotAllowed("maker and checker must be different people")
     with tx(con):
         con.execute("UPDATE purchase_orders SET status=? WHERE purchase_order_id=?", (new_status, po_id))
         con.execute("INSERT INTO purchase_order_events(purchase_order_id,event_at_utc,actor_reference,new_status,reason)"
                     " VALUES (?,?,?,?,?)", (po_id, now_utc(), by, new_status, reason))
+
+
+def cancel_purchase_order(con, po_id, by, reason):
+    require_human(by, "cancel")
+    _po_status_change(con, po_id, "cancelled", by, reason, ("draft", "approved", "sent"))
 
 
 def approve_purchase_order(con, po_id, by, note="approved"):
@@ -225,23 +295,55 @@ def mark_purchase_order_sent(con, po_id, by, reason):
     _po_status_change(con, po_id, "sent", by, reason, ("approved",))
 
 
-def receive_purchase_order(con, po_id, location_id, by, accepted: dict | None = None, delivery_ref="SIM-DELIVERY"):
-    """Simulated delivery. accepted = {po_line_id: qty}; default = full quantity. Posts ledger receipts."""
+def _received(con, po_line_id) -> int:
+    return con.execute("SELECT COALESCE(SUM(accepted_quantity_base_units),0) FROM goods_receipt_lines "
+                       "WHERE purchase_order_line_id=?", (po_line_id,)).fetchone()[0]
+
+
+def po_sent_date(con, po_id):
+    """Business date the PO was sent: the tracking 'sent' event (carries the simulation clock), else the audit event."""
+    try:
+        r = con.execute("SELECT event_at_utc FROM ext_shipment_events WHERE purchase_order_id=? AND status='sent' "
+                        "ORDER BY event_at_utc, event_id LIMIT 1", (po_id,)).fetchone()
+    except Exception:                               # ext tables not created (plain v1 use)
+        r = None
+    return r[0][:10] if r else None
+
+
+def receive_purchase_order(con, po_id, location_id, by, accepted: dict | None = None, delivery_ref="SIM-DELIVERY",
+                           received_on=None, record_lead_time=True):
+    """Goods receipt. accepted = {po_line_id: qty}; default = everything still open. PARTIAL receipts are allowed:
+    the PO becomes partially_received and stays open for the rest. Receiving more than is still open is refused.
+    Stock rises only through ledger movements (one 'receipt' movement per line). The ledger refuses backdated
+    movements, so movements carry the real time; received_on (business date) is kept in ext_receipt_dates.
+    When a line is complete, its actual lead time (received_on - sent date) is stored for planning."""
     po = con.execute("SELECT * FROM purchase_orders WHERE purchase_order_id=?", (po_id,)).fetchone()
+    if po is None:
+        raise NotFound("purchase order not found")
     if po["status"] not in ("sent", "partially_received"):
         raise WorkflowError(f"purchase order is {po['status']}; it must be sent before receiving")
     lines = con.execute("SELECT * FROM purchase_order_lines WHERE purchase_order_id=?", (po_id,)).fetchall()
+    by_id = {l["purchase_order_line_id"]: l for l in lines}
+    unknown = [k for k in (accepted or {}) if k not in by_id]
+    if unknown:
+        raise InvalidInput(f"lines {unknown} are not on {po['po_number']}")
     plan = []
     for ln in lines:
-        already = con.execute("SELECT COALESCE(SUM(accepted_quantity_base_units),0) FROM goods_receipt_lines "
-                              "WHERE purchase_order_line_id=?", (ln["purchase_order_line_id"],)).fetchone()[0]
-        qty = (accepted or {}).get(ln["purchase_order_line_id"], ln["quantity_base_units"] - already)
+        already = _received(con, ln["purchase_order_line_id"])
+        remaining = ln["quantity_base_units"] - already
+        qty = (accepted or {}).get(ln["purchase_order_line_id"], remaining if accepted is None else 0)
+        if qty < 0:
+            raise InvalidInput("received quantity cannot be negative")
+        if qty > remaining:
+            raise InvalidInput(f"line {ln['purchase_order_line_id']}: receiving {qty} but only {remaining} is still open")
         if qty > 0:
             plan.append((ln, int(qty), already))
     if not plan:
         raise WorkflowError("nothing to receive")
+    at = business_ts(received_on)
     payload = json.dumps([(l["purchase_order_line_id"], q) for l, q, _ in plan], sort_keys=True)
-    sha = hashlib.sha256(f"{po_id}:{payload}".encode()).hexdigest()
+    sha = hashlib.sha256(f"{po_id}:{payload}:{already_total(con, po_id)}".encode()).hexdigest()
+    sent_date = po_sent_date(con, po_id) if record_lead_time else None
     with tx(con):
         cur = con.execute("INSERT INTO goods_receipts(purchase_order_id,received_at_utc,received_by,status,"
                           "idempotency_key,delivery_reference,environment_id,request_sha256) VALUES (?,?,?,?,?,?,?,?)",
@@ -259,16 +361,257 @@ def receive_purchase_order(con, po_id, location_id, by, accepted: dict | None = 
                          "simulated goods receipt", f"GR:{gr_id}", by, f"mv:{gr_id}:{c2.lastrowid}",
                          po["environment_id"]))
         con.execute("UPDATE goods_receipts SET status='posted' WHERE goods_receipt_id=?", (gr_id,))
-        got = {l["purchase_order_line_id"]: already + q for l, q, already in plan}
+        if record_lead_time:
+            con.execute("INSERT INTO ext_receipt_dates(goods_receipt_id,purchase_order_id,receipt_date,partial,recorded_by,"
+                        "recorded_at_utc) VALUES (?,?,?,?,?,?)", (gr_id, po_id, at[:10], 0, by, now_utc()))
         full = True
         for l in lines:
-            done = got.get(l["purchase_order_line_id"])
-            if done is None:   # line not in this receipt: check what was received earlier
-                done = con.execute("SELECT COALESCE(SUM(accepted_quantity_base_units),0) FROM goods_receipt_lines "
-                                   "WHERE purchase_order_line_id=?", (l["purchase_order_line_id"],)).fetchone()[0]
-            full = full and done >= l["quantity_base_units"]
+            done = _received(con, l["purchase_order_line_id"])
+            complete = done >= l["quantity_base_units"]
+            full = full and complete
+            if complete and sent_date and any(p[0]["purchase_order_line_id"] == l["purchase_order_line_id"] for p in plan):
+                days = (date.fromisoformat(at[:10]) - date.fromisoformat(sent_date)).days
+                con.execute("INSERT OR IGNORE INTO ext_actual_lead_times(environment_id,purchase_order_id,"
+                            "purchase_order_line_id,supplier_id,material,sent_date,receipt_date,lead_days,recorded_by,"
+                            "recorded_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (po["environment_id"], po_id, l["purchase_order_line_id"], po["supplier_id"],
+                             l["material_reference"].removeprefix("MAT:"), sent_date, at[:10], max(0, days), by,
+                             now_utc()))
         new_status = "received" if full else "partially_received"
+        if record_lead_time and not full:
+            con.execute("UPDATE ext_receipt_dates SET partial=1 WHERE goods_receipt_id=?", (gr_id,))
         con.execute("UPDATE purchase_orders SET status=? WHERE purchase_order_id=?", (new_status, po_id))
         con.execute("INSERT INTO purchase_order_events(purchase_order_id,event_at_utc,actor_reference,new_status,reason)"
-                    " VALUES (?,?,?,?,?)", (po_id, now_utc(), by, new_status, f"goods receipt {gr_id}"))
+                    " VALUES (?,?,?,?,?)", (po_id, now_utc(), by, new_status,
+                                            f"goods receipt {gr_id}" + ("" if full else " (partial)")))
     return gr_id
+
+
+def already_total(con, po_id) -> int:
+    return con.execute("SELECT COALESCE(SUM(g.accepted_quantity_base_units),0) FROM goods_receipt_lines g JOIN "
+                       "purchase_order_lines l USING(purchase_order_line_id) WHERE l.purchase_order_id=?",
+                       (po_id,)).fetchone()[0]
+
+
+# ------------------------------------------------------------ open supply with ETAs
+def open_supply_detail(con, env_id, stock_item_id) -> list[dict]:
+    """Every open quantity on its way, with its ETA. PO lines: current ETA (supplier update) or the promised date.
+    Purchase-request lines not yet in a PO have no ETA (eta None) and always count as cover, so a rerun never
+    duplicates a request."""
+    marks = ",".join("?" * len(OPEN_PO_STATUSES))
+    out = []
+    try:
+        eta_sql = "COALESCE((SELECT current_eta FROM ext_po_line_status s WHERE s.purchase_order_line_id=pl.purchase_order_line_id), pl.expected_delivery_date)"
+        con.execute("SELECT 1 FROM ext_po_line_status LIMIT 1")
+    except Exception:
+        eta_sql = "pl.expected_delivery_date"
+    for r in con.execute(f"""SELECT p.purchase_order_id, p.po_number, p.supplier_id,
+                 pl.quantity_base_units - COALESCE((SELECT SUM(rl.accepted_quantity_base_units) FROM goods_receipt_lines rl
+                  WHERE rl.purchase_order_line_id=pl.purchase_order_line_id),0) AS qty, {eta_sql} AS eta
+             FROM purchase_order_lines pl JOIN purchase_orders p USING(purchase_order_id)
+             WHERE p.environment_id=? AND pl.stock_item_id=? AND p.status IN ({marks})""",
+                         (env_id, stock_item_id, *OPEN_PO_STATUSES)):
+        if r["qty"] > 0:
+            out.append(dict(source="po", po_id=r["purchase_order_id"], po_number=r["po_number"],
+                            supplier_id=r["supplier_id"], qty=r["qty"], eta=r["eta"]))
+    pr = con.execute("""SELECT COALESCE(SUM(l.requested_quantity_base_units),0)
+             FROM purchase_request_lines l JOIN purchase_requests r USING(purchase_request_id)
+             WHERE r.environment_id=? AND l.stock_item_id=? AND r.status IN ('draft','approved')
+               AND NOT EXISTS (SELECT 1 FROM purchase_order_lines pl
+                               WHERE pl.purchase_request_line_id=l.purchase_request_line_id)""",
+                     (env_id, stock_item_id)).fetchone()[0]
+    if pr:
+        out.append(dict(source="purchase_request", po_id=None, po_number=None, supplier_id=None, qty=pr, eta=None))
+    return out
+
+
+# ------------------------------------------------------------ PO line status (confirmed qty, promised date, ETA)
+def set_po_line_status(con, po_id, by, line_id=None, confirmed_qty=None, promised_date=None, current_eta=None):
+    """Upsert for one line (or every line of the PO when line_id is None). Only given fields change."""
+    po = con.execute("SELECT * FROM purchase_orders WHERE purchase_order_id=?", (po_id,)).fetchone()
+    if po is None:
+        raise NotFound("purchase order not found")
+    lines = con.execute("SELECT purchase_order_line_id, quantity_base_units, expected_delivery_date FROM "
+                        "purchase_order_lines WHERE purchase_order_id=?" + (" AND purchase_order_line_id=?" if line_id else ""),
+                        (po_id, line_id) if line_id else (po_id,)).fetchall()
+    if line_id and not lines:
+        raise InvalidInput(f"line {line_id} is not on {po['po_number']}")
+    for d in (promised_date, current_eta):
+        if d is not None:
+            try:
+                date.fromisoformat(d)
+            except ValueError:
+                raise InvalidInput(f"not a date (YYYY-MM-DD): {d}")
+    if confirmed_qty is not None and confirmed_qty < 0:
+        raise InvalidInput("confirmed quantity cannot be negative")
+    for l in lines:
+        con.execute("""INSERT INTO ext_po_line_status(purchase_order_line_id,purchase_order_id,environment_id,confirmed_qty,
+                         promised_date,current_eta,updated_by,updated_at_utc) VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(purchase_order_line_id) DO UPDATE SET
+                         confirmed_qty=COALESCE(?, confirmed_qty),
+                         promised_date=COALESCE(?, promised_date),
+                         current_eta=COALESCE(?, current_eta),
+                         updated_by=excluded.updated_by, updated_at_utc=excluded.updated_at_utc""",
+                    (l["purchase_order_line_id"], po_id, po["environment_id"], confirmed_qty,
+                     promised_date or l["expected_delivery_date"], current_eta or promised_date or l["expected_delivery_date"],
+                     by, now_utc(), confirmed_qty, promised_date, current_eta))   # update: only the given fields
+
+
+# ------------------------------------------------------------ RFQ state machine (v3)
+RFQ_FLOW = {
+    "draft":            {"pending_approval", "cancelled"},
+    "pending_approval": {"approved", "draft", "cancelled"},
+    "approved":         {"sent", "pending_approval", "cancelled"},     # -> pending_approval: approval void (edited)
+    "sent":             {"quote_received", "declined", "no_response", "cancelled"},
+    "no_response":      {"quote_received", "declined", "cancelled"},   # a late reply is still accepted
+    "quote_received":   set(),
+    "declined":         set(),
+    "cancelled":        set(),
+}
+RFQ_OPEN = ("draft", "pending_approval", "approved", "sent", "quote_received")
+RFQ_HASHED = ("channel", "recipient", "language", "subject", "body", "subject_en", "body_en", "subject_ar", "body_ar")
+
+
+def rfq_message_hash(r) -> str:
+    """Fingerprint of everything that decides what leaves the building: channel, recipient, both texts."""
+    keys = r.keys() if hasattr(r, "keys") else r
+    payload = json.dumps([r[k] if k in keys else None for k in RFQ_HASHED], ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def get_rfq(con, rfq_id):
+    r = con.execute("SELECT * FROM ext_rfqs WHERE rfq_id=?", (rfq_id,)).fetchone()
+    if r is None:
+        raise NotFound("RFQ not found")
+    return r
+
+
+def _rfq_move(con, r, new, by, reason, **cols):
+    """Change status (must be a legal step), set extra columns, write the audit event. Caller holds the transaction."""
+    if new != r["status"] and new not in RFQ_FLOW[r["status"]]:
+        raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; cannot go to {new}")
+    sets = ", ".join(f"{k}=?" for k in ("status", *cols))
+    con.execute(f"UPDATE ext_rfqs SET {sets} WHERE rfq_id=?", (new, *cols.values(), r["rfq_id"]))
+    con.execute("INSERT INTO ext_rfq_events(rfq_id,event_at_utc,actor,old_status,new_status,reason) VALUES (?,?,?,?,?,?)",
+                (r["rfq_id"], now_utc(), by, r["status"], new, reason))
+
+
+def rfq_submit(con, rfq_id, by, note="submitted for approval"):
+    r = get_rfq(con, rfq_id)
+    with tx(con):
+        _rfq_move(con, r, "pending_approval", by, note)
+
+
+def rfq_approve(con, rfq_id, by, note="approved to send"):
+    """A person other than the creator (and other than the last editor) approves the exact text."""
+    by = require_human(by, "approve")
+    r = get_rfq(con, rfq_id)
+    if r["status"] != "pending_approval":
+        raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; only an RFQ pending approval can be approved")
+    if by == r["created_by"]:
+        raise NotAllowed("maker and checker must be different people (you created this RFQ)")
+    if r["updated_by"] and by == r["updated_by"]:
+        raise NotAllowed("maker and checker must be different people (you edited this RFQ)")
+    h = rfq_message_hash(r)
+    with tx(con):
+        _rfq_move(con, r, "approved", by, note, approved_by=by, approved_at_utc=now_utc(), approved_hash=h,
+                  message_hash=h)
+
+
+def rfq_edit(con, rfq_id, by, changes: dict, validate=None):
+    """Edit text / recipient / channel / language. Editing an APPROVED RFQ voids the approval (back to pending)."""
+    allowed = {"subject_en", "body_en", "subject_ar", "body_ar", "language", "recipient", "channel"}
+    bad = set(changes) - allowed
+    if bad:
+        raise InvalidInput(f"cannot edit {sorted(bad)}")
+    r = get_rfq(con, rfq_id)
+    if r["status"] not in ("draft", "pending_approval", "approved"):
+        raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; it can no longer be edited")
+    row = dict(r)
+    row.update({k: v for k, v in changes.items() if v is not None})
+    if row["language"] not in ("en", "ar"):
+        raise InvalidInput("language must be en or ar")
+    if row["channel"] not in ("email", "whatsapp", "web_form", "manual"):
+        raise InvalidInput("channel must be email, whatsapp, web_form or manual")
+    row["subject"], row["body"] = row[f"subject_{row['language']}"], row[f"body_{row['language']}"]
+    if not row["subject"] or not row["body"]:
+        raise InvalidInput(f"no {row['language']} text to send")
+    if validate:
+        for lang in ("en", "ar"):
+            problems = validate(row[f"body_{lang}"] or "", lang)
+            if problems:
+                raise InvalidInput(f"{lang} text refused: " + "; ".join(problems))
+    new_hash = rfq_message_hash(row)
+    if new_hash == r["message_hash"]:
+        return r["status"]                           # nothing changed
+    cols = {k: row[k] for k in ("subject_en", "body_en", "subject_ar", "body_ar", "language", "recipient", "channel",
+                                "subject", "body")}
+    cols.update(message_hash=new_hash, updated_by=by, updated_at_utc=now_utc(), body_source="edited")
+    with tx(con):
+        if r["status"] == "approved":
+            cols.update(approved_by=None, approved_at_utc=None, approved_hash=None)
+            _rfq_move(con, r, "pending_approval", by, f"approval by {r['approved_by']} VOID: text edited after approval",
+                      **cols)
+            return "pending_approval"
+        _rfq_move(con, r, r["status"], by, "edited", **cols)
+    return r["status"]
+
+
+def rfq_hash_unchanged(r) -> bool:
+    return bool(r["approved_hash"]) and rfq_message_hash(r) == r["approved_hash"]
+
+
+def rfq_send_gate(con, rfq_id, by):
+    """Every check before anything may leave: a person, status approved, never sent before, text unchanged."""
+    by = require_human(by, "send")
+    r = get_rfq(con, rfq_id)
+    if r["status"] != "approved":
+        raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; it must be approved before sending"
+                            + (" (a second send needs a new RFQ and a new approval)" if r["sent_at_utc"] else ""))
+    if r["sent_at_utc"]:
+        raise WorkflowError(f"RFQ {r['rfq_number']} was already sent; a second send needs a new approval")
+    if not rfq_hash_unchanged(r):
+        with tx(con):
+            _rfq_move(con, r, "pending_approval", by, "approval VOID: message changed since approval (hash mismatch)",
+                      approved_by=None, approved_at_utc=None, approved_hash=None, message_hash=rfq_message_hash(r))
+        raise WorkflowError(f"RFQ {r['rfq_number']}: the message changed after approval; approval is void, approve again")
+    return r
+
+
+def rfq_mark_sent(con, rfq_id, by, mode, sent_to, sent_on=None, reason="sent"):
+    by = require_human(by, "send")
+    r = get_rfq(con, rfq_id)
+    if r["status"] != "approved":
+        raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; it must be approved")
+    with tx(con):
+        _rfq_move(con, r, "sent", by, reason, sent_by=by, sent_at_utc=business_ts(sent_on), send_mode=mode,
+                  sent_to=sent_to)
+
+
+def rfq_record_reply(con, rfq_id, by, declined=False, reason="reply received"):
+    """sent / no_response -> quote_received (or declined). A second reply leaves the status as it is."""
+    r = get_rfq(con, rfq_id)
+    new = "declined" if declined else "quote_received"
+    if r["status"] == new or r["status"] == "quote_received":
+        with tx(con):
+            con.execute("INSERT INTO ext_rfq_events(rfq_id,event_at_utc,actor,old_status,new_status,reason) "
+                        "VALUES (?,?,?,?,?,?)", (rfq_id, now_utc(), by, r["status"], r["status"], reason))
+        return r["status"]
+    if r["status"] not in ("sent", "no_response"):
+        raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; a reply can only be recorded after it was sent")
+    with tx(con):
+        _rfq_move(con, r, new, by, reason)
+    return new
+
+
+def rfq_mark_no_response(con, rfq_id, by, reason):
+    r = get_rfq(con, rfq_id)
+    with tx(con):
+        _rfq_move(con, r, "no_response", by, reason)
+
+
+def rfq_cancel(con, rfq_id, by, reason="cancelled"):
+    by = require_human(by, "cancel")
+    r = get_rfq(con, rfq_id)
+    with tx(con):
+        _rfq_move(con, r, "cancelled", by, reason)

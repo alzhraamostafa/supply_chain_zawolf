@@ -1,6 +1,9 @@
 {
-  "_note": "mode dry_run = nothing leaves the machine (messages go to outbox/). live = real SMTP/IMAP/webhooks. Env AGENT_SEND_MODE overrides. Secrets ONLY in environment variables named below.",
+  "_note": "mode dry_run = alerts and PO emails go to outbox/ only; live = real SMTP/IMAP/webhooks (env AGENT_SEND_MODE). send_mode is for RFQs: simulated (nothing leaves) | mailto (a link the person clicks and sends from their own mail / WhatsApp) | smtp (company SMTP; only to addresses on recipient_allowlist, e.g. \"rfq@supplier.com\" or \"@supplier.com\"). Env AGENT_RFQ_SEND_MODE overrides. test_recipient_override (env AGENT_TEST_RECIPIENT) sends every RFQ to that address instead. Secrets ONLY in the environment variables named below.",
   "mode": "dry_run",
+  "send_mode": "simulated",
+  "recipient_allowlist": [],
+  "test_recipient_override": "",
   "outbox_dir": "outbox",
   "inbox_dir": "inbox",
   "from_address": "",

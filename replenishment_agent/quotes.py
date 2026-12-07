@@ -6,12 +6,19 @@
      - optional LLM extractor; its output is REJECTED if it holds any number not present in the reply
 3. A person checks and confirms the quote (maker != checker). Only confirmed quotes are used.
 4. compare() ranks the confirmed offers per material; selection() feeds the best ones into the purchase order.
+5. v3: enter_quote() is the buyer typing a supplier's reply (phone, email, PDF). The person typing it IS the check,
+   so it is saved as confirmed. Units are validated: chemicals per kg (or ton), packaging per piece (or per 1000).
+   latest_valid_quotes() gives planning the newest valid quote per material (it overrides the old RFQ history).
 """
 from __future__ import annotations
 import json, os, re
 
+from datetime import date
+
 import scraper
-from db import now_utc, tx
+import workflow as wf
+from db import business_ts, now_utc, tx
+from workflow import InvalidInput, NotFound
 
 AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 NUM = r"(\d[\d,]*(?:\.\d+)?)"
@@ -25,7 +32,7 @@ DATE = re.compile(r"(\d{4}-\d{2}-\d{2})|(\d{1,2})/(\d{1,2})/(\d{4})")
 DECLINE = re.compile(r"regret|unable to (?:quote|supply)|not available|out of stock|نعتذر|غير متوفر|لا يتوفر", re.I)
 
 
-class QuoteError(Exception):
+class QuoteError(wf.WorkflowError):
     pass
 
 
@@ -125,11 +132,9 @@ def _llm_extract(text, rfq_lines, llm):
     return out
 
 
-def _call_claude(prompt):                          # pragma: no cover (needs an API key)
-    import anthropic
-    msg = anthropic.Anthropic().messages.create(model=os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5"),
-                                                max_tokens=1500, messages=[{"role": "user", "content": prompt}])
-    return "".join(b.text for b in msg.content if getattr(b, "text", None))
+def _call_claude(prompt):                          # pragma: no cover (kept for old callers; see llm.py)
+    import llm as llm_mod
+    return llm_mod.call_claude(prompt, 1500)
 
 
 def rfq_lines(con, rfq_id):
@@ -142,8 +147,9 @@ def ingest(con, rfq_id, text, source="email", received_at=None, actor="replenish
         raise QuoteError("RFQ not found")
     lines = rfq_lines(con, rfq_id)
     parsed, method = parse_reply(text, lines), "parser"
-    if llm is None and os.environ.get("ANTHROPIC_API_KEY"):
-        llm = _call_claude
+    if llm is None:
+        import llm as llm_mod                     # Gemini / Claude / none, chosen in llm.py
+        llm = llm_mod.default()
     if llm is not None and len(parsed) < len(lines):
         try:
             got = _llm_extract(text, lines, llm)
@@ -154,19 +160,16 @@ def ingest(con, rfq_id, text, source="email", received_at=None, actor="replenish
     declined = not parsed and bool(DECLINE.search(text))
     with tx(con):
         cur = con.execute("INSERT INTO ext_quotes(rfq_id,received_at_utc,source,raw_text,extracted_by,extraction_method,"
-                          "status) VALUES (?,?,?,?,?,?,'extracted')",
-                          (rfq_id, received_at or now_utc(), source, text, actor, method))
+                          "status,environment_id) VALUES (?,?,?,?,?,?,'extracted',?)",
+                          (rfq_id, business_ts(received_at), source, text, actor, method, rfq["environment_id"]))
         qid = cur.lastrowid
         for p in parsed:
             con.execute("INSERT INTO ext_quote_lines(quote_id,rfq_line_id,unit_price_piastres,price_basis_base_units,"
                         "moq_base_units,lead_days,valid_until,evidence) VALUES (?,?,?,?,?,?,?,?)",
                         (qid, p["rfq_line_id"], p["unit_price_piastres"], p["price_basis_base_units"],
                          p["moq_base_units"], p["lead_days"], p["valid_until"], p["evidence"]))
-        new = "declined" if declined else "quoted"
-        if rfq["status"] in ("sent", "approved", "quoted"):
-            con.execute("UPDATE ext_rfqs SET status=? WHERE rfq_id=?", (new, rfq_id))
-            con.execute("INSERT INTO ext_rfq_events(rfq_id,event_at_utc,actor,new_status,reason) VALUES (?,?,?,?,?)",
-                        (rfq_id, now_utc(), actor, new, f"reply received ({source}), {len(parsed)} priced line(s)"))
+    if rfq["status"] in ("sent", "no_response", "quote_received"):
+        wf.rfq_record_reply(con, rfq_id, actor, declined, f"reply received ({source}), {len(parsed)} priced line(s)")
     return dict(quote_id=qid, lines=len(parsed), of=len(lines), method=method, declined=declined)
 
 
@@ -176,7 +179,7 @@ def add_line(con, quote_id, rfq_line_id, price_egp, per, moq=None, lead_days=Non
     if q is None or q[0] != "extracted":
         raise QuoteError("quote must exist and not be decided yet")
     unit = con.execute("SELECT unit FROM ext_rfq_lines WHERE rfq_line_id=?", (rfq_line_id,)).fetchone()[0]
-    basis = {"kg": 1000, "ton": 1_000_000, "piece": 1, "1000": 1000}[per]
+    basis = price_basis(unit, per)
     with tx(con):
         con.execute("DELETE FROM ext_quote_lines WHERE quote_id=? AND rfq_line_id=?", (quote_id, rfq_line_id))
         con.execute("INSERT INTO ext_quote_lines(quote_id,rfq_line_id,unit_price_piastres,price_basis_base_units,"
@@ -187,6 +190,10 @@ def add_line(con, quote_id, rfq_line_id, price_egp, per, moq=None, lead_days=Non
 
 
 def decide(con, quote_id, by, confirm=True, note=""):
+    try:
+        wf.require_human(by, "confirm a quote")
+    except wf.NotAllowed as e:
+        raise QuoteError(str(e))
     q = con.execute("SELECT * FROM ext_quotes WHERE quote_id=?", (quote_id,)).fetchone()
     if q is None:
         raise QuoteError("quote not found")
@@ -237,3 +244,124 @@ def selection(con, pr_id) -> dict:
                                      lead_days=o["lead_days"] if o["lead_days"] is not None else (o["need_days"] or 0),
                                      material=o["material"], unit=o["unit"])
             for o in best.values()}
+
+
+
+# ------------------------------------------------------------------ v3: manual entry, validity, planning feed
+PER = {"g": {"kg": 1000, "ton": 1_000_000}, "pcs": {"piece": 1, "1000": 1000, "1000 pieces": 1000}}
+
+
+def price_basis(unit: str, per: str) -> int:
+    """Base units one price covers. Chemicals (stored in g) are priced per kg or ton; packaging per piece or 1000."""
+    try:
+        return PER[unit][per]
+    except KeyError:
+        allowed = ", ".join(PER.get(unit, {}))
+        what = "chemicals" if unit == "g" else "packaging"
+        raise InvalidInput(f"price per '{per}' is not valid for {what}; use {allowed}")
+
+
+def _iso(d, what):
+    if d in (None, ""):
+        return None
+    try:
+        return date.fromisoformat(str(d)[:10]).isoformat()
+    except ValueError:
+        raise InvalidInput(f"{what} must be a date YYYY-MM-DD, got {d!r}")
+
+
+def enter_quote(con, rfq_id, by, lines: list[dict], received_on=None, source_note=None) -> int:
+    """The buyer types the supplier's reply. lines: rfq_line_id (or material), price_egp, per, moq (kg for chemicals,
+    pieces for packaging), lead_time_days, promised_delivery_date, valid_until. Saved as CONFIRMED by that person."""
+    by = wf.require_human(by, "enter a quote")
+    r = con.execute("SELECT * FROM ext_rfqs WHERE rfq_id=?", (rfq_id,)).fetchone()
+    if r is None:
+        raise NotFound("RFQ not found")
+    if r["status"] not in ("sent", "no_response", "quote_received"):
+        raise wf.WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; a quote can only be entered after it was sent")
+    if not lines:
+        raise InvalidInput("no quote lines")
+    rl = {l["rfq_line_id"]: l for l in rfq_lines(con, rfq_id)}
+    by_mat = {l["material"]: l for l in rl.values()}
+    recv = _iso(received_on, "received_on") or now_utc()[:10]
+    rows = []
+    for x in lines:
+        line = rl.get(x.get("rfq_line_id")) or by_mat.get(x.get("material"))
+        if line is None:
+            raise InvalidInput(f"line {x.get('rfq_line_id') or x.get('material')} is not on {r['rfq_number']}")
+        price = float(x.get("price_egp") or 0)
+        if price <= 0:
+            raise InvalidInput(f"{line['material']}: price must be positive")
+        basis = price_basis(line["unit"], x.get("per") or ("kg" if line["unit"] == "g" else "piece"))
+        lead = x.get("lead_time_days")
+        if lead is not None and (int(lead) < 0 or int(lead) > 365):
+            raise InvalidInput(f"{line['material']}: lead time must be 0-365 days")
+        moq = x.get("moq")
+        if moq is not None and float(moq) < 0:
+            raise InvalidInput(f"{line['material']}: MOQ cannot be negative")
+        promised, valid = _iso(x.get("promised_delivery_date"), "promised_delivery_date"), _iso(x.get("valid_until"), "valid_until")
+        if valid and valid < recv:
+            raise InvalidInput(f"{line['material']}: quote already expired ({valid} is before {recv})")
+        if promised and promised < recv:
+            raise InvalidInput(f"{line['material']}: delivery date {promised} is before the quote date {recv}")
+        rows.append((line["rfq_line_id"], int(round(price * 100)), basis,
+                     _moq_base(float(moq), "kg" if line["unit"] == "g" else "pcs", line["unit"]) if moq else None,
+                     int(lead) if lead is not None else None, valid, promised))
+    with tx(con):
+        cur = con.execute("INSERT INTO ext_quotes(rfq_id,received_at_utc,source,raw_text,extracted_by,extraction_method,"
+                          "status,decided_by,decided_at_utc,environment_id,source_note) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                          (rfq_id, business_ts(recv), "manual_entry", source_note or "(entered by hand)", by,
+                           "manual_entry", "confirmed", by, now_utc(), r["environment_id"], source_note))
+        qid = cur.lastrowid
+        for row in rows:
+            con.execute("INSERT INTO ext_quote_lines(quote_id,rfq_line_id,unit_price_piastres,price_basis_base_units,"
+                        "moq_base_units,lead_days,valid_until,promised_delivery_date,evidence) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (qid, *row[:6], row[6], f"entered by {by}"))
+    wf.rfq_record_reply(con, rfq_id, by, False, f"quote {qid} entered by {by} ({len(rows)} line(s))")
+    return qid
+
+
+def quote_rows(con, env_id, as_of: str, max_age_days: int = 30, material: str | None = None) -> list[dict]:
+    """Every CONFIRMED quote line with its age and validity. Expired = valid_until before as_of, or no validity
+    date and older than max_age_days (policy quote_max_age_days)."""
+    q = """SELECT ql.*, q.quote_id, q.received_at_utc, q.extraction_method, q.decided_by, r.rfq_id, r.rfq_number,
+                  r.supplier_id, COALESCE(s.supplier_name, c.name) supplier_name, s.payment_terms,
+                  s.supplier_id IS NOT NULL registered_supplier,
+                  rl.material, rl.unit, rl.stock_item_id, rl.qty_base_units
+           FROM ext_quote_lines ql JOIN ext_quotes q USING(quote_id) JOIN ext_rfq_lines rl USING(rfq_line_id)
+           JOIN ext_rfqs r ON r.rfq_id=rl.rfq_id LEFT JOIN suppliers s ON s.supplier_id=r.supplier_id
+           LEFT JOIN ext_companies c ON c.company_id=r.supplier_id
+           WHERE q.status='confirmed' AND r.environment_id=?""" + (" AND rl.material=?" if material else "") + \
+        " ORDER BY q.received_at_utc, ql.quote_line_id"
+    out = []
+    for x in con.execute(q, (env_id, material) if material else (env_id,)):
+        d = dict(x)
+        d["received_on"] = d["received_at_utc"][:10]
+        d["age_days"] = (date.fromisoformat(as_of) - date.fromisoformat(d["received_on"])).days
+        d["expired"] = (d["valid_until"] < as_of) if d["valid_until"] else d["age_days"] > max_age_days
+        per_unit = 1000 if d["unit"] == "g" else 1                  # show per kg / per piece
+        d["price_egp_per_unit"] = round(d["unit_price_piastres"] / 100 * per_unit / d["price_basis_base_units"], 4)
+        d["price_unit"] = "kg" if d["unit"] == "g" else "piece"
+        d["moq_display"] = None if d["moq_base_units"] is None else (d["moq_base_units"] / 1000 if d["unit"] == "g"
+                                                                    else d["moq_base_units"])
+        out.append(d)
+    return out
+
+
+def latest_valid_quotes(con, env_id, as_of: str, max_age_days: int = 30) -> dict:
+    """{material: newest non-expired confirmed quote line from a REGISTERED supplier}. Used by planning.sourcing().
+    Quotes from directory companies are compared (compare_material) but cannot drive a purchase order until the
+    company is added to the suppliers master."""
+    best = {}
+    for d in quote_rows(con, env_id, as_of, max_age_days):
+        if not d["expired"] and d["age_days"] >= 0 and d["registered_supplier"]:
+            best[d["material"]] = d                   # rows are oldest first, so the newest wins
+    return best
+
+
+def compare_material(con, env_id, material, as_of, max_age_days=30) -> list[dict]:
+    """Newest confirmed quote per supplier for one material, cheapest valid first."""
+    latest = {}
+    for d in quote_rows(con, env_id, as_of, max_age_days, material):
+        latest[d["supplier_id"]] = d
+    return sorted(latest.values(), key=lambda d: (d["expired"], d["price_egp_per_unit"]))

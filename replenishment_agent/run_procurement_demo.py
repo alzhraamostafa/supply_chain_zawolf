@@ -6,6 +6,9 @@ Everything is offline: supplier websites are the invented pages in demo/sites, s
 notices are generated .eml files, messaging is in dry-run mode (outgoing mail is written to a temp outbox).
 """
 import argparse, hashlib, os, shutil, sys, tempfile
+
+if hasattr(sys.stdout, "reconfigure"):  # Windows consoles default to cp1252; Arabic text needs UTF-8
+    sys.stdout.reconfigure(encoding="utf-8")
 from datetime import date, timedelta
 from email.message import EmailMessage
 from pathlib import Path

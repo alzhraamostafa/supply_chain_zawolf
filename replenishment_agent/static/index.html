@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Replenishment API test page</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; background: #fff; color: #111; }
+  table { border-collapse: collapse; margin: 6px 0; }
+  td, th { border: 1px solid #999; padding: 3px 6px; vertical-align: top; font-size: 13px; }
+  pre { background: #f3f3f3; padding: 6px; white-space: pre-wrap; max-height: 320px; overflow: auto; }
+  .rtl { direction: rtl; text-align: right; font-family: Tahoma, "Segoe UI", sans-serif; }
+  .red { background: #f7c6c6; } .amber { background: #fbe5b5; } .green { background: #d3efd3; } .grey { background: #eee; }
+  textarea { width: 100%; height: 160px; }
+  fieldset { margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Replenishment API test page</h1>
+<p>For trying the API by hand. The real website is built by the website team against <a href="/docs">/docs</a> and API.md.
+Every write sends the headers X-User and X-Role below.</p>
+<fieldset>
+  <legend>Who am I</legend>
+  User <input id="user" value="sara_buyer">
+  Role <select id="role">
+    <option>buyer</option><option>procurement_manager</option><option>finance_director</option>
+    <option>warehouse</option><option>viewer</option>
+  </select>
+  <button onclick="call('GET','/health')">/health</button>
+  <button onclick="call('POST','/sandbox/seed-demo-stock')">seed demo stock (sandbox)</button>
+</fieldset>
+
+<fieldset>
+  <legend>Stock and alerts</legend>
+  <button onclick="stock()">GET /stock</button>
+  <button onclick="call('GET','/alerts')">GET /alerts</button>
+  <button onclick="call('POST','/rfq/prepare',{from_alerts:true}).then(rfqs)">Prepare RFQs from alerts</button>
+  <div id="stock"></div>
+</fieldset>
+
+<fieldset>
+  <legend>RFQs</legend>
+  <button onclick="rfqs()">GET /rfq</button>
+  Sourcing RFQ: material <input id="smat" size="26" placeholder="Aloe_Vera_Extract_10X">
+  suppliers <input id="ssup" size="20" placeholder="SUP-EG-01,SUP-EG-02">
+  <button onclick="call('POST','/rfq/prepare',{materials:[{material:val('smat')}],suppliers:val('ssup').split(',').map(s=>s.trim()).filter(Boolean)}).then(rfqs)">prepare</button>
+  <div id="rfqs"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Enter a supplier quote</legend>
+  RFQ id <input id="qrfq" size="4"> line id <input id="qline" size="4">
+  price EGP <input id="qprice" size="7"> per <select id="qper"><option>kg</option><option>ton</option><option>piece</option><option>1000</option></select>
+  MOQ <input id="qmoq" size="6"> lead days <input id="qlead" size="4">
+  delivery date <input id="qdel" size="10" placeholder="YYYY-MM-DD"> valid until <input id="qvalid" size="10" placeholder="YYYY-MM-DD">
+  <button onclick="enterQuote()">POST /quotes</button>
+  <br>Compare: material <input id="cmat" size="26"> <button onclick="call('GET','/quotes?material='+encodeURIComponent(val('cmat')))">GET /quotes</button>
+</fieldset>
+
+<fieldset>
+  <legend>Purchase requests and orders</legend>
+  <button onclick="call('GET','/purchase-requests')">GET /purchase-requests</button>
+  PR <input id="pr" size="4">
+  <button onclick="call('POST','/purchase-requests/'+val('pr')+'/approve')">approve PR</button>
+  <button onclick="call('POST','/purchase-orders?purchase_request_id='+val('pr'))">draft POs</button>
+  | PO <input id="po" size="4">
+  <button onclick="call('POST','/purchase-orders/'+val('po')+'/approve')">approve PO</button>
+  <button onclick="call('POST','/purchase-orders/'+val('po')+'/send')">send PO</button>
+</fieldset>
+
+<fieldset>
+  <legend>Deliveries</legend>
+  <button onclick="deliveries()">GET /deliveries</button> today <input id="today" size="10" placeholder="(business clock)">
+  <br>PO <input id="dpo" size="4"> status <select id="dst">
+    <option>confirmed_by_supplier</option><option>shipped</option><option>in_transit</option><option>delayed</option><option>delivered</option>
+  </select> on <input id="don" size="10" placeholder="YYYY-MM-DD"> ETA <input id="deta" size="10" placeholder="YYYY-MM-DD">
+  carrier <input id="dcar" size="8"> tracking <input id="dtrk" size="10">
+  <button onclick="call('POST','/deliveries/'+val('dpo')+'/update',clean({status:val('dst'),on:val('don'),eta:val('deta'),carrier:val('dcar'),tracking_ref:val('dtrk')})).then(deliveries)">add update</button>
+  <br>Receive on PO <input id="rpo" size="4"> line <input id="rline" size="4"> qty (g or pcs) <input id="rqty" size="9"> on <input id="ron" size="10" placeholder="YYYY-MM-DD">
+  <button onclick="receive()">record receipt (empty line = all open)</button>
+  <div id="deliv"></div>
+</fieldset>
+
+<h3>Last response</h3>
+<pre id="out"></pre>
+
+<script>
+const val = id => document.getElementById(id).value.trim();
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const clean = o => Object.fromEntries(Object.entries(o).filter(([k, v]) => v !== '' && v != null));
+async function call(method, path, body) {
+  const h = {'X-User': val('user'), 'X-Role': val('role')};
+  if (body !== undefined) h['Content-Type'] = 'application/json';
+  const r = await fetch(path, {method, headers: h, body: body === undefined ? undefined : JSON.stringify(body)});
+  let data; try { data = await r.json(); } catch (e) { data = await r.text(); }
+  document.getElementById('out').textContent = method + ' ' + path + '  ->  ' + r.status + '\n' + JSON.stringify(data, null, 2);
+  return data;
+}
+async function stock() {
+  const d = await call('GET', '/stock');
+  let h = '<table><tr><th>material</th><th>status</th><th>on hand</th><th>cover d</th><th>ROP</th><th>order qty</th><th>supply at risk</th><th>supplier</th><th>price from</th></tr>';
+  for (const r of d.rows) h += `<tr class="${r.rag}"><td>${esc(r.material)}</td><td>${esc(r.status)} ${esc(r.severity || '')}</td>
+    <td>${esc(r.on_hand)} ${esc(r.unit)}</td><td>${esc(r.cover_days)}</td><td>${esc(r.rop)}</td><td>${esc(r.order_qty)}</td>
+    <td>${esc(r.supply_at_risk)}</td><td>${esc(r.supplier_id)}</td><td>${esc(r.price_source)}</td></tr>`;
+  document.getElementById('stock').innerHTML = h + '</table>';
+}
+async function rfqs() {
+  const d = await call('GET', '/rfq');
+  let h = '<table><tr><th>RFQ</th><th>English</th><th>العربية</th><th>actions</th></tr>';
+  for (const r of d) {
+    h += `<tr><td>#${r.rfq_id} ${esc(r.rfq_number)}<br>${esc(r.supplier_id)} via ${esc(r.channel)} (${esc(r.language)})<br>
+      <b>${esc(r.status)}</b><br>created by ${esc(r.created_by)}<br>approved by ${esc(r.approved_by || '-')} ${esc(r.approved_at_utc || '')}
+      <br>sent ${esc(r.sent_at_utc || '-')} ${esc(r.send_mode || '')}<br>lines: ${r.lines.map(l => l.rfq_line_id + '=' + esc(l.material)).join(', ')}</td>
+      <td dir="ltr"><input id="se${r.rfq_id}" value="${esc(r.subject_en)}" size="40"><textarea id="be${r.rfq_id}">${esc(r.body_en)}</textarea></td>
+      <td dir="rtl" class="rtl"><input id="sa${r.rfq_id}" dir="rtl" value="${esc(r.subject_ar)}" size="40"><textarea dir="rtl" class="rtl" id="ba${r.rfq_id}">${esc(r.body_ar)}</textarea></td>
+      <td><button onclick="saveRfq(${r.rfq_id})">save edit</button><br>
+      <button onclick="call('POST','/rfq/${r.rfq_id}/approve').then(rfqs)">Approve</button><br>
+      <button ${r.can_send ? '' : 'disabled'} onclick="sendRfq(${r.rfq_id})">Send</button><br>
+      <button onclick="call('POST','/rfq/${r.rfq_id}/cancel').then(rfqs)">cancel</button></td></tr>`;
+  }
+  document.getElementById('rfqs').innerHTML = h + '</table>';
+}
+async function sendRfq(id) {
+  const d = await call('POST', `/rfq/${id}/send`);
+  if (d.link && confirm('Open the prepared message in your mail client / WhatsApp?')) window.open(d.link);
+  rfqs();
+}
+function saveRfq(id) {
+  call('PUT', '/rfq/' + id, {subject_en: val('se' + id), body_en: document.getElementById('be' + id).value,
+                             subject_ar: val('sa' + id), body_ar: document.getElementById('ba' + id).value}).then(rfqs);
+}
+function enterQuote() {
+  const line = clean({rfq_line_id: +val('qline') || null, price_egp: +val('qprice'), per: val('qper'),
+                      moq: val('qmoq') === '' ? null : +val('qmoq'), lead_time_days: val('qlead') === '' ? null : +val('qlead'),
+                      promised_delivery_date: val('qdel'), valid_until: val('qvalid')});
+  call('POST', '/quotes', {rfq_id: +val('qrfq'), lines: [line]});
+}
+async function deliveries() {
+  const d = await call('GET', '/deliveries' + (val('today') ? '?today=' + val('today') : ''));
+  let h = '<table><tr><th>PO</th><th>status</th><th>line</th><th>open</th><th>promised</th><th>ETA</th><th>stockout</th><th>flags</th></tr>';
+  for (const o of d.orders) for (const l of o.lines)
+    h += `<tr class="${l.at_risk ? 'red' : l.late ? 'amber' : ''}"><td>#${o.po_id} ${esc(o.po_number)} ${esc(o.supplier_id)}</td>
+      <td>${esc(o.tracking_status)}</td><td>${l.po_line_id} ${esc(l.material)}</td><td>${l.remaining_qty} ${esc(l.unit)}</td>
+      <td>${esc(l.promised_date)}</td><td>${esc(l.current_eta)}</td><td>${esc(l.stockout_date || '-')}</td>
+      <td>${l.late ? 'LATE ' + l.days_late + 'd ' : ''}${l.at_risk ? 'AT RISK' : ''}</td></tr>`;
+  h += '</table><ul>' + d.alerts.map(a => `<li>${esc(a.message)}</li>`).join('') + '</ul>';
+  document.getElementById('deliv').innerHTML = h;
+}
+function receive() {
+  const body = clean({received_on: val('ron')});
+  if (val('rline')) body.lines = [{po_line_id: +val('rline'), qty: +val('rqty')}];
+  call('POST', '/deliveries/' + val('rpo') + '/receive', body).then(deliveries);
+}
+</script>
+</body>
+</html>

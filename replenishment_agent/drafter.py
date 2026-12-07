@@ -57,21 +57,19 @@ def numbers_are_safe(candidate: str, reference: str) -> bool:
     return _numbers(candidate) <= _numbers(reference)
 
 
-def _call_claude(prompt: str) -> str:          # pragma: no cover  (needs network and an API key)
-    import anthropic
-    client = anthropic.Anthropic()
-    model = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
-    msg = client.messages.create(model=model, max_tokens=700,
-                                 messages=[{"role": "user", "content": prompt}])
-    return "".join(b.text for b in msg.content if getattr(b, "text", None))
+def _call_claude(prompt: str) -> str:          # pragma: no cover  (kept for old callers; see llm.py)
+    import llm as llm_mod
+    return llm_mod.call_claude(prompt, 700)
 
 
 def draft_message(supplier_name, pr_number, lines, lang="en", llm=None, rfq=False):
     """Returns (text, source). source = 'template' | 'llm'. llm: callable(prompt)->str, or None."""
     base = template_message(supplier_name, pr_number, lines, lang, rfq)
-    if llm is None and not os.environ.get("ANTHROPIC_API_KEY"):
+    if llm is None:
+        import llm as llm_mod                     # Gemini / Claude / none, chosen in llm.py
+        llm = llm_mod.default()
+    if llm is None:
         return base, "template"
-    llm = llm or _call_claude
     prompt = ("Rewrite this supplier request politely and concisely in "
               f"{'Arabic' if lang == 'ar' else 'English'}. Keep every item, quantity and date exactly as given. "
               "Do not add prices, numbers, discounts or commitments. Return only the message.\n\n" + base)
@@ -126,3 +124,39 @@ def po_message(supplier_name, po_number, lines, lang="en"):
             f"Dear {supplier_name},\n\nPlease find our purchase order {po_number} for:\n{rows}\n\n"
             f"Please confirm receipt, and when the goods ship send the shipping notice with the quantities shipped, "
             f"the carrier and the tracking number. Keep {po_number} in the subject.\n\nBest regards,")
+
+
+# ---------------------------------------------------------------- v3: what an RFQ may and may not say
+NO_COMMIT = {"en": "does not commit us to a purchase", "ar": "لا تمثل التزامًا بالشراء"}
+_PRICE = re.compile(r"(?:EGP|LE|L\.E\.?|USD|\$|€|جنيه|ج\.م)\s*\d|\d[\d,.]*\s*(?:EGP|LE|L\.E\.?|USD|جنيه|ج\.م)", re.I)
+_FORBIDDEN = [
+    (re.compile(r"\bdiscount|\boffer you\b|\bwe (?:will|shall) (?:buy|purchase|order|pay)\b|\bwe commit\b|"
+                r"\bconfirmed order\b|\d\s*%", re.I), "discounts, percentages or purchase commitments"),
+    (re.compile(r"خصم|سنقوم بالشراء|نلتزم بالشراء|نؤكد الطلب"), "discounts or purchase commitments (Arabic)"),
+]
+
+
+def check_rfq_text(text: str, lang: str) -> list[str]:
+    """Problems that block an RFQ text: a price, a discount / commitment, or the no-commitment sentence removed.
+    The reply-format placeholders ('EGP ____') are fine: they hold no number."""
+    problems = []
+    if _PRICE.search(text or ""):
+        problems.append("contains a price (an RFQ asks for prices, it never states one)")
+    for pat, what in _FORBIDDEN:
+        if pat.search(text or ""):
+            problems.append(f"contains {what}")
+    if NO_COMMIT[lang] not in (text or ""):
+        problems.append(f"must keep the sentence '{NO_COMMIT[lang]}'")
+    return problems
+
+
+def reminder_message(supplier_name, rfq_number, original_number, lines, lang="en"):
+    """Follow-up for an RFQ without a reply. Same lines and reply block; returns (subject, body, source)."""
+    subject, body, _ = rfq_message(supplier_name, rfq_number, lines, lang, llm=None)
+    if lang == "ar":
+        head = f"تذكير: لم نتلق بعد ردكم على طلب عرض السعر {original_number}.\n\n"
+        subject = f"[{rfq_number}] تذكير: طلب عرض سعر (مرجع {original_number})"
+    else:
+        head = f"Reminder: we have not yet received your reply to our request for quotation {original_number}.\n\n"
+        subject = f"[{rfq_number}] Reminder: request for quotation (ref {original_number})"
+    return subject, head + body, "template"

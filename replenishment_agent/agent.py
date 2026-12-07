@@ -12,7 +12,10 @@ Usage (always on a COPY of the database):
   python agent.py --db work.db po-send --po 1 --by finance_checker
 """
 from __future__ import annotations
-import argparse, hashlib, json, sys
+import argparse, hashlib, json, os, sys
+
+if hasattr(sys.stdout, "reconfigure"):  # Windows consoles default to cp1252; Arabic text needs UTF-8
+    sys.stdout.reconfigure(encoding="utf-8")
 
 import numpy as np
 import pandas as pd
@@ -40,14 +43,17 @@ CAVEATS = [
 
 
 class ReplenishmentAgent:
-    def __init__(self, cfg: Config, llm=None):
+    def __init__(self, cfg: Config, llm=None, threadsafe=False):
         self.cfg, self.llm = cfg, llm
-        self.con = connect(cfg.db_path)
+        wf.AGENT_ACTORS.add(cfg.agent_actor)          # the agent may prepare, never approve or send
+        self.con = connect(cfg.db_path, check_same_thread=not threadsafe)
         store.ensure_schema(self.con)
         self.env_id = wf.ensure_environment(self.con, cfg.environment, cfg.agent_actor,
                                             "replenishment agent sandbox")
         self.loc_id = wf.ensure_location(self.con, self.env_id, "RAW_MATERIAL_WH")
         self.as_of = cfg.as_of or self.con.execute("SELECT MAX(order_date) FROM commercial_order_history").fetchone()[0]
+        # business clock for sends, quotes, ETAs and late checks. Sandbox: the data date, so dates line up.
+        self.today = cfg.today or os.environ.get("AGENT_TODAY") or self.as_of
 
     # ---------------------------------------------------------------- analysis
     def _context(self):
@@ -55,22 +61,23 @@ class ReplenishmentAgent:
         weekly = pl.weekly_units(self.con, self.as_of)
         mat_w = pl.material_weekly(weekly, bom, pl.scrap_rates(self.con),
                                    self.cfg.policy["apply_scrap_allowance"])
-        src = pl.sourcing(self.con, self.cfg.aliases)
-        if self.cfg.policy.get("use_observed_lead_times"):
-            src = self._observed_leads(src)
+        q = self.valid_quotes()
+        actual = self.actual_lead_times() if self.cfg.policy.get("use_observed_lead_times", True) else {}
+        src = pl.sourcing(self.con, self.cfg.aliases, quotes=q, actual_leads=actual, policy=self.cfg.policy)
         kinds = bom.drop_duplicates("material").set_index("material")["kind"].to_dict()
-        return dict(bom=bom, warnings=warns, weekly=weekly, mat_w=mat_w, src=src, kinds=kinds)
+        return dict(bom=bom, warnings=warns, weekly=weekly, mat_w=mat_w, src=src, kinds=kinds, quotes=q)
 
-    def _observed_leads(self, src):
-        """Replace RFQ-history lead times with lead times measured by delivery tracking, once there are enough."""
-        obs, n_min = tracking.observed_lead_times(self.con, self.env_id), self.cfg.policy.get("observed_lead_min_orders", 3)
-        src = src.copy()
-        for material, row in src.iterrows():
-            days = obs.get((row["supplier_id"], material), [])
-            if len(days) >= n_min:
-                src.loc[material, "lead_mean"] = float(np.mean(days))
-                src.loc[material, "lead_sd"] = float(np.std(days))
-        return src
+    def valid_quotes(self):
+        return quotes.latest_valid_quotes(self.con, self.env_id, self.today,
+                                          self.cfg.policy.get("quote_max_age_days", 30))
+
+    def actual_lead_times(self) -> dict:
+        """{(supplier_id, material): [lead days, ...]} measured at goods receipt (receipt date - sent date)."""
+        out = {}
+        for r in self.con.execute("SELECT supplier_id, material, lead_days FROM ext_actual_lead_times "
+                                  "WHERE environment_id=? ORDER BY lead_time_id", (self.env_id,)):
+            out.setdefault((r[0], r[1]), []).append(r[2])
+        return out
 
     def _stock_item(self, material):
         r = self.con.execute("SELECT stock_item_id FROM stock_items WHERE identity_reference=?", (material,)).fetchone()
@@ -82,7 +89,7 @@ class ReplenishmentAgent:
         for material, kind in sorted(ctx["kinds"].items()):
             sid = self._stock_item(material)
             stock = wf.stock_on_hand(self.con, self.env_id, sid, self.loc_id) if sid else None
-            supply = wf.open_supply(self.con, self.env_id, sid) if sid else 0
+            supply = wf.open_supply_detail(self.con, self.env_id, sid) if sid else 0
             src = ctx["src"].loc[material] if material in ctx["src"].index else None
             out.append(pl.assess_material(material, kind, ctx["mat_w"][material], src, stock, supply,
                                           self.cfg.policy, self.as_of))
@@ -213,6 +220,86 @@ class ReplenishmentAgent:
         tracking.record(self.con, po_id, "sent", by, at=at, source="agent", note=reason)
         return reason
 
+    # ---------------------------------------------------------------- v3 views (used by the API)
+    def stock_table(self, assessments=None) -> list[dict]:
+        """One row per material: on hand, cover, ROP, order quantity and a red / amber / green status.
+        red = order now (cover shorter than lead time); amber = order soon, or supply at risk; green = fine;
+        grey = cannot judge (stock unknown, no supplier, no demand)."""
+        assessments = assessments or self.analyze()[0]
+        rows = []
+        for a in assessments:
+            if a.status == "ALERT":
+                rag = "red" if a.severity == "critical" else "amber"
+            elif a.status == "OK":
+                rag = "amber" if a.supply_at_risk else "green"
+            else:
+                rag = "grey"
+            rows.append(dict(material=a.material, kind=a.kind, unit=a.unit, status=a.status, rag=rag,
+                             severity=a.severity, on_hand=a.on_hand, open_supply=a.open_supply,
+                             supply_at_risk=a.supply_at_risk, cover_days=_r(a.cover_days), rop=_r(a.rop),
+                             safety_stock=_r(a.safety_stock), lead_days=a.lead_days, lead_sd=_r(a.lead_sd),
+                             stockout_date=a.stockout_date, order_by=a.order_by, order_qty=a.order_qty,
+                             supplier_id=a.supplier_id, price_source=a.price_source, lead_source=a.lead_source,
+                             quote_id=a.quote_id, est_cost_egp=a.est_cost_egp))
+        return rows
+
+    def deliveries(self, today=None, include_closed=False, assessments=None):
+        assess = {a.material: a for a in (assessments or self.analyze()[0])}
+        return tracking.deliveries(self.con, self.env_id, today or self.today, assess, include_closed)
+
+    def delivery_alerts(self, today=None, views=None):
+        today = today or self.today
+        assessments, ctx = self.analyze()
+        views = views or self.deliveries(today, assessments=assessments)
+        options = pl.supplier_options(self.con, self.cfg.aliases, ctx["quotes"])
+        return tracking.delivery_alerts(views, today, options, self.cfg.policy.get("expedite_window_days", 7))
+
+    def count_stock(self, material, qty_display: float, by):
+        """Set a material's stock to a counted quantity. qty_display in kg (chemicals) or pieces (packaging).
+        Lower than the ledger: a negative adjustment (any environment).
+        Higher, or stock still unknown: SANDBOX ONLY, through a labelled 'sandbox stock entry' purchase order that
+        is received at once (the ledger accepts positive stock only from goods receipts). Returns (old, new, unit)."""
+        by = wf.require_human(by, "count stock")
+        assessments, ctx = self.analyze()
+        a = next((x for x in assessments if x.material == material), None)
+        if a is None:
+            raise wf.NotFound(f"unknown material {material}")
+        new = int(round(qty_display * (1000 if a.unit == "g" else 1)))
+        if new < 0:
+            raise wf.InvalidInput("counted quantity cannot be negative")
+        sid = wf.ensure_stock_item(self.con, material, a.kind, a.unit)
+        old = wf.stock_on_hand(self.con, self.env_id, sid, self.loc_id)
+        if old is not None and new <= old:
+            wf.count_stock_down(self.con, self.env_id, sid, self.loc_id, new, by)
+            return old, new, a.unit
+        if "demo" not in self.cfg.environment and "sandbox" not in self.cfg.environment:
+            raise wf.NotAllowed("stock can only rise through a real goods receipt outside a demo / sandbox environment")
+        src = ctx["src"].loc[material] if material in ctx["src"].index else None
+        supplier = src["supplier_id"] if src is not None else (rfq.category_suppliers(self.con, a.kind) or [None])[0]
+        if supplier is None:
+            raise wf.WorkflowError(f"no supplier in the master for the category of {material}")
+        wf.ensure_opening(self.con, self.env_id, sid, self.loc_id, by)
+        delta = new - (old or 0)
+        if delta > 0:
+            self._sandbox_receive([dict(stock_item_id=sid, qty=delta, note=f"SANDBOX STOCK ENTRY by {by}",
+                                        policy=dict(method="sandbox_stock_entry"))],
+                                  {sid: dict(supplier_id=supplier, rfq_id=a.rfq_id, material=material, unit=a.unit,
+                                             price_piastres=int(src["price_piastres"]) if src is not None else 1,
+                                             price_basis=pl.KIND_UNIT[a.kind][1], lead_days=0)},
+                                  maker=by, checker="sandbox_stock_entry_approver", ref="SANDBOX-STOCK-ENTRY")
+        return old, new, a.unit
+
+    def _sandbox_receive(self, lines, sourcing, maker, checker, ref):
+        """Sandbox only: request -> approval -> PO -> send -> immediate receipt, so stock rises the only way the
+        ledger allows. Labelled in every row; not counted as a real lead time."""
+        pr_id = wf.create_purchase_request(self.con, self.env_id, None, lines, maker)
+        wf.decide_purchase_request(self.con, pr_id, True, checker, ref)
+        for po_id in wf.create_purchase_orders(self.con, pr_id, sourcing, self.as_of, maker):
+            wf.approve_purchase_order(self.con, po_id, checker)
+            wf.send_purchase_order_simulated(self.con, po_id, checker)
+            wf.receive_purchase_order(self.con, po_id, self.loc_id, checker, delivery_ref=ref, record_lead_time=False)
+        return pr_id
+
     # ---------------------------------------------------------------- demo stock (sandbox only)
     def seed_demo_stock(self, maker="sandbox_seed", checker="sandbox_seed_approver"):
         """Gives the sandbox warehouse a starting stock of 0.4-3.0 weeks per material.
@@ -231,16 +318,15 @@ class ReplenishmentAgent:
                 continue
             src = ctx["src"].loc[a.material]
             lines.append(dict(stock_item_id=sid, qty=qty, note="DEMO SEED", policy=dict(method="demo_seed")))
-            sourcing[sid] = dict(supplier_id=src["supplier_id"], rfq_id=int(src["rfq_id"]), material=a.material,
+            sourcing[sid] = dict(supplier_id=src["supplier_id"], rfq_id=a.rfq_id, material=a.material,
                                  unit=a.unit, price_piastres=int(src["price_piastres"]),
                                  price_basis=pl.KIND_UNIT[a.kind][1], lead_days=0)
-        pr_id = wf.create_purchase_request(self.con, self.env_id, None, lines, maker)
-        wf.decide_purchase_request(self.con, pr_id, True, checker, "demo seed")
-        for po_id in wf.create_purchase_orders(self.con, pr_id, sourcing, self.as_of, maker):
-            wf.approve_purchase_order(self.con, po_id, checker)
-            wf.send_purchase_order_simulated(self.con, po_id, checker)
-            wf.receive_purchase_order(self.con, po_id, self.loc_id, checker, delivery_ref="DEMO-SEED")
+        pr_id = self._sandbox_receive(lines, sourcing, maker, checker, "DEMO-SEED")
         return pr_id, len(lines)
+
+
+def _r(v, n=1):
+    return None if v is None else round(float(v), n)
 
 
 # -------------------------------------------------------------------- report
@@ -308,6 +394,6 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except (wf.WorkflowError, rfq.RFQError, quotes.QuoteError, tracking.TrackingError) as e:   # a rule refused
+    except wf.WorkflowError as e:            # a rule refused (RFQ / quote / tracking errors are WorkflowErrors too)
         print(f"REFUSED: {e}", file=sys.stderr)
         sys.exit(1)
