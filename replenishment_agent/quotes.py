@@ -141,7 +141,35 @@ def rfq_lines(con, rfq_id):
     return [dict(r) for r in con.execute("SELECT * FROM ext_rfq_lines WHERE rfq_id=?", (rfq_id,))]
 
 
-def ingest(con, rfq_id, text, source="email", received_at=None, actor="replenishment_agent", llm=None) -> dict:
+PER_PIECE = re.compile(r"per\s*(?:piece|pc|pcs|unit|bottle|drum|can)\b|/\s*(?:pc|pcs|piece)\b|للقطعة|لكل قطعة|للعبوة", re.I)
+PER_WEIGHT = re.compile(r"per\s*(?:kg|kilo\w*|ton|tonne)\b|/\s*(?:kg|ton)\b|للكيلو|للكيلوجرام|للطن|/\s*كجم|/\s*كيلو", re.I)
+UNIT_WORD = re.compile(r"\b(?:kg|kgs|kilo\w*|ton|tons|tonne|g|gram|piece|pieces|pc|pcs|unit|1000)\b|كجم|كيلو|طن|قطعة|ألف|الف", re.I)
+
+
+def review_flags(parsed: list[dict], lines: list, method: str, declined: bool) -> list[str]:
+    """Why a person must look closely: missing lines, unit doubts, AI-read. Empty list = clear rule-parser result."""
+    flags = []
+    by_id = {l["rfq_line_id"]: l for l in lines}
+    if not parsed and not declined:
+        flags.append("no price found in the reply")
+    elif len(parsed) < len(lines) and not declined:
+        got = {p["rfq_line_id"] for p in parsed}
+        flags.append("no price for: " + ", ".join(l["material"] for l in lines if l["rfq_line_id"] not in got))
+    for p in parsed:
+        l, ev = by_id[p["rfq_line_id"]], p.get("evidence") or ""
+        if l["unit"] == "g" and PER_PIECE.search(ev):
+            flags.append(f"{l['material']}: price looks per piece, but chemicals are priced per kg / ton")
+        elif l["unit"] != "g" and PER_WEIGHT.search(ev):
+            flags.append(f"{l['material']}: price looks per kg / ton, but packaging is priced per piece / 1000")
+        elif not UNIT_WORD.search(ev.split("|", 1)[-1] if "|" in ev else ev):
+            flags.append(f"{l['material']}: unit not stated, read as per {'kg' if l['unit'] == 'g' else 'piece'}")
+    if method == "llm_checked":
+        flags.append("read by the AI (every number was found in the email, but check the meaning)")
+    return flags
+
+
+def ingest(con, rfq_id, text, source="email", received_at=None, actor="replenishment_agent", llm=None,
+           inbox_id=None, document_id=None) -> dict:
     rfq = con.execute("SELECT * FROM ext_rfqs WHERE rfq_id=?", (rfq_id,)).fetchone()
     if rfq is None:
         raise QuoteError("RFQ not found")
@@ -158,19 +186,25 @@ def ingest(con, rfq_id, text, source="email", received_at=None, actor="replenish
         except Exception:
             pass                                    # guardrail or error: keep the deterministic result
     declined = not parsed and bool(DECLINE.search(text))
+    flags = review_flags(parsed, lines, method, declined)
+    confidence = "high" if not flags else "low"
     with tx(con):
         cur = con.execute("INSERT INTO ext_quotes(rfq_id,received_at_utc,source,raw_text,extracted_by,extraction_method,"
-                          "status,environment_id) VALUES (?,?,?,?,?,?,'extracted',?)",
-                          (rfq_id, business_ts(received_at), source, text, actor, method, rfq["environment_id"]))
+                          "status,environment_id,confidence,review_flags,inbox_id,document_id) "
+                          "VALUES (?,?,?,?,?,?,'extracted',?,?,?,?,?)",
+                          (rfq_id, business_ts(received_at), source, text, actor, method, rfq["environment_id"],
+                           confidence, json.dumps(flags, ensure_ascii=False), inbox_id, document_id))
         qid = cur.lastrowid
         for p in parsed:
             con.execute("INSERT INTO ext_quote_lines(quote_id,rfq_line_id,unit_price_piastres,price_basis_base_units,"
                         "moq_base_units,lead_days,valid_until,evidence) VALUES (?,?,?,?,?,?,?,?)",
                         (qid, p["rfq_line_id"], p["unit_price_piastres"], p["price_basis_base_units"],
                          p["moq_base_units"], p["lead_days"], p["valid_until"], p["evidence"]))
-    if rfq["status"] in ("sent", "no_response", "quote_received"):
-        wf.rfq_record_reply(con, rfq_id, actor, declined, f"reply received ({source}), {len(parsed)} priced line(s)")
-    return dict(quote_id=qid, lines=len(parsed), of=len(lines), method=method, declined=declined)
+    if rfq["status"] in ("sent", "no_response", "quote_received", "replied_needs_review"):
+        wf.rfq_record_reply(con, rfq_id, actor, declined, f"reply received ({source}), {len(parsed)} priced line(s)"
+                            + (f"; needs review: {'; '.join(flags)}" if flags else ""), needs_review=bool(flags))
+    return dict(quote_id=qid, lines=len(parsed), of=len(lines), method=method, declined=declined,
+                confidence=confidence, flags=flags, status="draft (a person must confirm it)")
 
 
 def add_line(con, quote_id, rfq_line_id, price_egp, per, moq=None, lead_days=None, valid_until=None):
@@ -206,6 +240,9 @@ def decide(con, quote_id, by, confirm=True, note=""):
     with tx(con):
         con.execute("UPDATE ext_quotes SET status=?, decided_by=?, decided_at_utc=? WHERE quote_id=?",
                     ("confirmed" if confirm else "rejected", by, now_utc(), quote_id))
+    r = con.execute("SELECT status FROM ext_rfqs WHERE rfq_id=?", (q["rfq_id"],)).fetchone()
+    if confirm and r and r[0] == "replied_needs_review":      # the person checked it: the RFQ has its quote
+        wf.rfq_record_reply(con, q["rfq_id"], by, False, f"quote {quote_id} checked and confirmed by {by}")
 
 
 # ------------------------------------------------------------------ comparison
@@ -277,7 +314,7 @@ def enter_quote(con, rfq_id, by, lines: list[dict], received_on=None, source_not
     r = con.execute("SELECT * FROM ext_rfqs WHERE rfq_id=?", (rfq_id,)).fetchone()
     if r is None:
         raise NotFound("RFQ not found")
-    if r["status"] not in ("sent", "no_response", "quote_received"):
+    if r["status"] not in ("sent", "no_response", "quote_received", "replied_needs_review"):
         raise wf.WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; a quote can only be entered after it was sent")
     if not lines:
         raise InvalidInput("no quote lines")

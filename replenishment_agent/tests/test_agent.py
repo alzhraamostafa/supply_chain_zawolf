@@ -415,7 +415,8 @@ def test_nothing_leaves_in_simulated_or_mailto_mode_and_smtp_respects_allowlist(
         def starttls(self): pass
         def login(self, *a): pass
         def send_message(self, m): sent.append(m)
-    smtp_cfg = dict(v3.v3["msg"], send_mode="smtp", smtp=dict(host="smtp.invalid", port=587, starttls=True))
+    smtp_cfg = dict(v3.v3["msg"], send_mode="smtp", smtp=dict(host="smtp.invalid", port=587, starttls=True),
+                    from_address="procurement@company.invalid", allow_send_in_sandbox=True)   # v4: explicit opt-in
     v3.con.execute("UPDATE ext_rfqs SET channel='email', recipient='sales@y.invalid' WHERE rfq_id=?", (other[1],))
     rq.approve_rfq(v3.con, other[1], MANAGER)
     with pytest.raises(wf.NotAllowed):

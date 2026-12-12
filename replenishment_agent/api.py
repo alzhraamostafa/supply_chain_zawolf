@@ -19,12 +19,13 @@ from contextlib import contextmanager
 from datetime import date, timedelta
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import companies as co
-import ops, quotes, rfq, tracking
+import ops, quotes, rag, replies, rfq, tracking
+import sender as snd
 import workflow as wf
 from agent import ReplenishmentAgent
 from config import Config
@@ -179,6 +180,28 @@ class Followups(BaseModel):
     today: Optional[str] = None
 
 
+class Assign(BaseModel):
+    rfq_id: int
+
+
+class Redo(BaseModel):
+    recipient: Optional[str] = Field(None, description="corrected address; default: the same one")
+    channel: Optional[Literal["email", "whatsapp", "web_form", "manual"]] = None
+
+
+class Ask(BaseModel):
+    question: str
+    k: int = Field(5, ge=1, le=20)
+    supplier_id: Optional[str] = None
+    rfq_id: Optional[int] = None
+    material: Optional[str] = None
+    kind: Optional[str] = None
+
+
+class DocQuote(BaseModel):
+    rfq_id: int
+
+
 # ------------------------------------------------------------------ app
 class Caller(BaseModel):
     user: Optional[str]
@@ -187,7 +210,7 @@ class Caller(BaseModel):
 
 def create_app(agent: ReplenishmentAgent | None = None, sender_factory=None) -> FastAPI:
     """agent: an already opened agent (tests). Otherwise opened from the environment (AGENT_DB, AGENT_ENV)."""
-    app = FastAPI(title="Replenishment Agent API", version="3.0.0",
+    app = FastAPI(title="Replenishment Agent API", version="4.0.0",
                   description="Autonomy level 1: the agent prepares, people decide. See API.md for examples.")
     lock = threading.RLock()
     state = {"agent": agent}
@@ -612,6 +635,120 @@ def create_app(agent: ReplenishmentAgent | None = None, sender_factory=None) -> 
             day = body.received_on or ag.today
             return clean(dict(goods_receipt_id=gr, order=tracking.delivery_view(ag.con, po_id, day,
                                                                                {a.material: a for a in ag.analyze()[0]})))
+
+    # -------------------------------------------------------------- v4: sending, mailbox, replies
+    @app.get("/mail/status", tags=["mail"])
+    def mail_status():
+        with agent_locked() as ag:
+            return snd.send_status(ag.cfg.messaging, ag.con, ag.cfg.environment)
+
+    @app.post("/mail/check", tags=["mail"])
+    def mail_check(c: Caller = Depends(need(*BUYERS))):
+        with agent_locked() as ag:
+            return dict(snd.check_connections(ag.cfg.messaging), note="logins only; nothing was sent")
+
+    @app.post("/mail/poll", tags=["mail"])
+    def mail_poll(c: Caller = Depends(need(*BUYERS))):
+        with agent_locked() as ag:
+            mailer, notifier = ops.services(ag)
+            log = ops.poll_inbox(ag, mailer, notifier, ag.llm)
+            return dict(read=len(log), log=log, needs_person=len(replies.unmatched(ag.con, ag.env_id)))
+
+    @app.get("/replies/unmatched", tags=["mail"])
+    def replies_unmatched():
+        with agent_locked() as ag:
+            return replies.unmatched(ag.con, ag.env_id)
+
+    @app.post("/replies/{inbox_id}/assign", tags=["mail"])
+    def reply_assign(inbox_id: int, body: Assign, c: Caller = Depends(need(*BUYERS))):
+        with agent_locked() as ag:
+            _own(ag, body.rfq_id)
+            return replies.assign(ag.con, inbox_id, body.rfq_id, c.user, ag.cfg.agent_actor, ag.llm,
+                                  ops.services(ag)[1])
+
+    @app.post("/replies/{inbox_id}/dismiss", tags=["mail"])
+    def reply_dismiss(inbox_id: int, body: Note = Note(), c: Caller = Depends(need(*BUYERS))):
+        with agent_locked() as ag:
+            replies.dismiss(ag.con, inbox_id, c.user, body.note or "not a supplier reply")
+            return dict(inbox_id=inbox_id, dismissed_by=c.user)
+
+    @app.post("/rfq/{rfq_id}/send-reset", tags=["rfq"])
+    def rfq_send_reset(rfq_id: int, body: Note = Note(), c: Caller = Depends(need(*BUYERS))):
+        with agent_locked() as ag:
+            _own(ag, rfq_id)
+            wf.rfq_send_reset(ag.con, rfq_id, c.user, body.note or "checked the Sent folder: not sent")
+            return _rfq(ag, rfq_id)
+
+    @app.post("/rfq/{rfq_id}/redo", tags=["rfq"])
+    def rfq_redo(rfq_id: int, body: Redo = Redo(), c: Caller = Depends(need(*BUYERS))):
+        with agent_locked() as ag:
+            _own(ag, rfq_id)
+            new = rfq.redo(ag.con, rfq_id, c.user, body.recipient, body.channel, today=ag.today,
+                           reply_days=ag.cfg.messaging.get("rfq_reply_days", 3))
+            return dict(old=_rfq(ag, rfq_id), new=_rfq(ag, new))
+
+    @app.post("/rfq/{rfq_id}/form-prefill", tags=["rfq"])
+    def rfq_form_prefill(rfq_id: int, c: Caller = Depends(need(*BUYERS))):
+        import formfill
+        from mailer import Mailer
+        with agent_locked() as ag:
+            _own(ag, rfq_id)
+            res = formfill.prepare(ag.con, rfq_id, c.user, Mailer(ag.cfg.messaging).outbox,
+                                   ag.cfg.messaging.get("company_profile", {}))
+            return res
+
+    @app.post("/suppliers/{party_id}/form-prefill/enable", tags=["suppliers"])
+    def form_prefill_enable(party_id: str, c: Caller = Depends(need(*BUYERS))):
+        import formfill
+        with agent_locked() as ag:
+            formfill.enable(ag.con, ag.env_id, party_id, c.user)
+            return dict(party_id=party_id, enabled_by=c.user)
+
+    @app.post("/companies/{company_id}/verify", tags=["companies"])
+    def company_verify(company_id: str, c: Caller = Depends(need(*BUYERS))):
+        with agent_locked() as ag:
+            co.verify(ag.con, ag.env_id, company_id, c.user)
+            return dict(dict(ag.con.execute("SELECT * FROM ext_companies WHERE company_id=?", (company_id,)).fetchone()))
+
+    # -------------------------------------------------------------- v4: documents (RAG)
+    @app.post("/documents", tags=["documents"])
+    async def document_upload(file: UploadFile = File(...), kind: str = Form("other"),
+                              supplier_id: Optional[str] = Form(None), rfq_id: Optional[int] = Form(None),
+                              material: Optional[str] = Form(None), c: Caller = Depends(need(*BUYERS, "warehouse"))):
+        data = await file.read(rag.MAX_BYTES + 1)
+        with agent_locked() as ag:
+            if rfq_id is not None:
+                _own(ag, rfq_id)
+            return rag.add_file(ag.con, ag.env_id, file.filename or "upload", c.user, data=data, kind=kind,
+                                supplier_id=supplier_id, rfq_id=rfq_id, material=material)
+
+    @app.get("/documents", tags=["documents"])
+    def document_list():
+        with agent_locked() as ag:
+            return rag.documents(ag.con, ag.env_id)
+
+    @app.get("/documents/search", tags=["documents"])
+    def document_search(q: str, k: int = Query(5, ge=1, le=20), supplier_id: Optional[str] = None,
+                        rfq_id: Optional[int] = None, material: Optional[str] = None, kind: Optional[str] = None):
+        with agent_locked() as ag:
+            return rag.search(ag.con, ag.env_id, q, k, supplier_id=supplier_id, rfq_id=rfq_id, material=material,
+                              kind=kind)
+
+    @app.post("/documents/ask", tags=["documents"])
+    def document_ask(body: Ask, c: Caller = Depends(need())):
+        with agent_locked() as ag:
+            return rag.ask(ag.con, ag.env_id, body.question, ag.llm, body.k, supplier_id=body.supplier_id,
+                           rfq_id=body.rfq_id, material=body.material, kind=body.kind)
+
+    @app.post("/documents/{document_id}/as-quote", tags=["documents"])
+    def document_as_quote(document_id: int, body: DocQuote, c: Caller = Depends(need(*BUYERS))):
+        with agent_locked() as ag:
+            _own(ag, body.rfq_id)
+            d = ag.con.execute("SELECT environment_id FROM ext_documents WHERE document_id=?", (document_id,)).fetchone()
+            if d is None or d[0] != ag.env_id:
+                raise wf.NotFound("document not found")
+            res = rag.quote_from_document(ag.con, document_id, body.rfq_id, ag.cfg.agent_actor, ag.llm)
+            return dict(res, detail="DRAFT quote: a person confirms it (POST /quotes/{id}/confirm)")
 
     # -------------------------------------------------------------- sandbox
     @app.post("/sandbox/seed-demo-stock", tags=["sandbox"])

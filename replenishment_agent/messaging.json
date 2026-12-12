@@ -1,24 +1,35 @@
 {
-  "_note": "mode dry_run = alerts and PO emails go to outbox/ only; live = real SMTP/IMAP/webhooks (env AGENT_SEND_MODE). send_mode is for RFQs: simulated (nothing leaves) | mailto (a link the person clicks and sends from their own mail / WhatsApp) | smtp (company SMTP; only to addresses on recipient_allowlist, e.g. \"rfq@supplier.com\" or \"@supplier.com\"). Env AGENT_RFQ_SEND_MODE overrides. test_recipient_override (env AGENT_TEST_RECIPIENT) sends every RFQ to that address instead. Secrets ONLY in the environment variables named below.",
+  "_note": "mode dry_run = alerts and PO emails go to outbox/ only; live = real SMTP/IMAP/webhooks (env AGENT_SEND_MODE). send_mode is for RFQs: simulated (nothing leaves) | mailto (a link the person clicks and sends from their own mail / WhatsApp) | smtp (company SMTP; only to addresses on recipient_allowlist, e.g. \"rfq@supplier.com\" or \"@supplier.com\"). Env AGENT_RFQ_SEND_MODE overrides. test_recipient_override (env AGENT_TEST_RECIPIENT) sends every RFQ to that address instead. Secrets ONLY in the environment variables named below. v4: send_enabled false (or env AGENT_SEND_ENABLED=0) is the KILL SWITCH for every real send. Limits: send_limit_per_hour / send_limit_per_day, send_pause_seconds between emails of a batch. In a demo/sandbox environment smtp needs env AGENT_RFQ_SEND_MODE=smtp (or allow_send_in_sandbox true). Real RFQ emails go only to VERIFIED contacts. imap.enabled true (or env AGENT_IMAP_ENABLED=1) reads replies without mode live. company_profile fills supplier website forms (formfill.py). See SEND_SETUP.md.",
   "mode": "dry_run",
   "send_mode": "simulated",
   "recipient_allowlist": [],
   "test_recipient_override": "",
+  "send_enabled": true,
+  "send_limit_per_hour": 10,
+  "send_limit_per_day": 50,
+  "send_pause_seconds": 5,
+  "allow_send_in_sandbox": false,
+  "attachments_enabled": false,
   "outbox_dir": "outbox",
   "inbox_dir": "inbox",
   "from_address": "",
+  "reply_to": "",
   "smtp": {
     "host": "",
     "port": 587,
     "user": "",
     "password_env": "AGENT_SMTP_PASSWORD",
-    "starttls": true
+    "starttls": true,
+    "ssl": false
   },
   "imap": {
     "host": "",
+    "port": 993,
     "user": "",
     "password_env": "AGENT_IMAP_PASSWORD",
-    "folder": "INBOX"
+    "folder": "INBOX",
+    "enabled": false,
+    "lookback_days": 14
   },
   "alerts": {
     "email_to": [],
@@ -29,5 +40,12 @@
   },
   "rfq_reply_days": 3,
   "ack_expected_days": 2,
-  "carriers": {}
+  "carriers": {},
+  "company_profile": {
+    "name": "",
+    "contact_person": "",
+    "email": "",
+    "phone": "",
+    "city": ""
+  }
 }

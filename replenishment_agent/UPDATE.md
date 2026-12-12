@@ -23,7 +23,7 @@ python run_procurement_demo.py --db smart_supply_chain_simulation_v5_recovered_r
 | Purchase order | Uses the best confirmed quote, needs a second person to approve, is emailed to the supplier, and starts the delivery clock. |
 | Delivery tracking | Status chain sent → acknowledged → in production → shipped → in transit → out for delivery → delivered, with what was actually shipped per line. Stock rises only by what the warehouse receives. Timeline: days to confirm, to ship, in transit, total lead time, days late or early. |
 | Delivery alerts | Late, not confirmed by the supplier, delivery date moved, short shipment, delivered but not received. |
-| Supplier scorecard | Average lead time, on-time %, fill rate. After 3 delivered orders, the measured lead time replaces the history value in the reorder calculation. |
+| Supplier scorecard | Average lead time, on-time %, fill rate. (Changed in v3: each measured lead time is blended into the reorder calculation from the first delivered order.) |
 | Inbox | Supplier emails are routed by the `[RFQ-…]` / `[PO-…]` tag in the subject; each email is handled once. |
 | `watch` command | One full cycle: alerts, inbox, delivery chasing. Meant to run every hour. |
 

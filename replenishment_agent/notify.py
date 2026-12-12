@@ -76,8 +76,9 @@ class Notifier:
                                 f"{it['po_number']} ({it['supplier_id']}): {it['reason']}", it["detail"])
         return sent
 
-    def quote(self, rfq_number, supplier, n_lines):
-        return self.notify("quote", f"quote:{rfq_number}", "info",
+    def quote(self, rfq_number, supplier, n_lines, flags=None):
+        check = ("\nCHECK CAREFULLY:\n- " + "\n- ".join(flags)) if flags else ""
+        return self.notify("quote", f"quote:{rfq_number}", "warning" if flags else "info",
                            f"Quote received for {rfq_number} from {supplier}",
-                           f"{n_lines} priced line(s) extracted. A person must check and confirm them "
-                           f"before they are used in a purchase order.", force=True)
+                           f"{n_lines} priced line(s) extracted into a DRAFT quote. A person must check and confirm "
+                           f"it before it is used in a purchase order.{check}", force=True)

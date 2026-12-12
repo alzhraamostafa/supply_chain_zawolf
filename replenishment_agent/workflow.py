@@ -462,13 +462,15 @@ RFQ_FLOW = {
     "draft":            {"pending_approval", "cancelled"},
     "pending_approval": {"approved", "draft", "cancelled"},
     "approved":         {"sent", "pending_approval", "cancelled"},     # -> pending_approval: approval void (edited)
-    "sent":             {"quote_received", "declined", "no_response", "cancelled"},
-    "no_response":      {"quote_received", "declined", "cancelled"},   # a late reply is still accepted
+    "sent":             {"quote_received", "replied_needs_review", "declined", "no_response", "bounced", "cancelled"},
+    "no_response":      {"quote_received", "replied_needs_review", "declined", "bounced", "cancelled"},  # late reply ok
+    "replied_needs_review": {"quote_received", "declined", "cancelled"},  # a person checks the reply / draft quote
     "quote_received":   set(),
     "declined":         set(),
+    "bounced":          {"cancelled"},      # never re-sent: a resend is a NEW RFQ with a new approval (rfq.redo)
     "cancelled":        set(),
 }
-RFQ_OPEN = ("draft", "pending_approval", "approved", "sent", "quote_received")
+RFQ_OPEN = ("draft", "pending_approval", "approved", "sent", "quote_received", "replied_needs_review")
 RFQ_HASHED = ("channel", "recipient", "language", "subject", "body", "subject_en", "body_en", "subject_ar", "body_ar")
 
 
@@ -570,6 +572,10 @@ def rfq_send_gate(con, rfq_id, by):
                             + (" (a second send needs a new RFQ and a new approval)" if r["sent_at_utc"] else ""))
     if r["sent_at_utc"]:
         raise WorkflowError(f"RFQ {r['rfq_number']} was already sent; a second send needs a new approval")
+    if r["send_started_at_utc"]:
+        raise WorkflowError(f"RFQ {r['rfq_number']}: a send started at {r['send_started_at_utc']} and did not finish "
+                            "(crash or lost connection). It may have reached the supplier. A person checks the Sent "
+                            "folder, then either marks it sent (rfq-mark-sent) or clears the attempt (rfq-send-reset)")
     if not rfq_hash_unchanged(r):
         with tx(con):
             _rfq_move(con, r, "pending_approval", by, "approval VOID: message changed since approval (hash mismatch)",
@@ -578,21 +584,61 @@ def rfq_send_gate(con, rfq_id, by):
     return r
 
 
-def rfq_mark_sent(con, rfq_id, by, mode, sent_to, sent_on=None, reason="sent"):
+def rfq_mark_sent(con, rfq_id, by, mode, sent_to, sent_on=None, reason="sent", message_id=None):
     by = require_human(by, "send")
     r = get_rfq(con, rfq_id)
     if r["status"] != "approved":
         raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; it must be approved")
     with tx(con):
         _rfq_move(con, r, "sent", by, reason, sent_by=by, sent_at_utc=business_ts(sent_on), send_mode=mode,
-                  sent_to=sent_to)
+                  sent_to=sent_to, send_started_at_utc=None, message_id=message_id or r["message_id"])
 
 
-def rfq_record_reply(con, rfq_id, by, declined=False, reason="reply received"):
-    """sent / no_response -> quote_received (or declined). A second reply leaves the status as it is."""
+def rfq_send_started(con, rfq_id, by, message_id=None):
+    """Written (and committed) just BEFORE a real transmission. If the process dies after the email left but before
+    rfq_mark_sent, the gate refuses a second send until a person checks (no double email to a supplier)."""
     r = get_rfq(con, rfq_id)
-    new = "declined" if declined else "quote_received"
-    if r["status"] == new or r["status"] == "quote_received":
+    with tx(con):
+        _rfq_move(con, r, r["status"], by, "send started", send_started_at_utc=now_utc(), message_id=message_id)
+
+
+def rfq_send_failed(con, rfq_id, by, reason):
+    """The mail server refused before accepting the message: nothing left, the RFQ stays approved."""
+    r = get_rfq(con, rfq_id)
+    with tx(con):
+        _rfq_move(con, r, r["status"], by, f"send failed, nothing delivered: {reason}"[:500], send_started_at_utc=None)
+
+
+def rfq_send_reset(con, rfq_id, by, note):
+    """A person checked the Sent folder: the email did NOT leave. Clears the stuck attempt (audit event kept)."""
+    by = require_human(by, "clear a send attempt")
+    r = get_rfq(con, rfq_id)
+    if r["status"] != "approved" or not r["send_started_at_utc"]:
+        raise WorkflowError(f"RFQ {r['rfq_number']} has no unfinished send attempt")
+    with tx(con):
+        _rfq_move(con, r, "approved", by, f"unfinished send cleared by {by}: {note}", send_started_at_utc=None)
+
+
+def rfq_mark_bounced(con, rfq_id, by, reason):
+    """Delivery failed (bounce email). Never re-sent automatically."""
+    r = get_rfq(con, rfq_id)
+    if r["status"] == "bounced":
+        return "bounced"
+    with tx(con):
+        _rfq_move(con, r, "bounced", by, f"delivery failed: {reason}"[:500], bounce_reason=reason[:500])
+    return "bounced"
+
+
+def rfq_record_reply(con, rfq_id, by, declined=False, reason="reply received", needs_review=False):
+    """sent / no_response -> quote_received, replied_needs_review (a person must look) or declined.
+    A second reply leaves a final status as it is."""
+    r = get_rfq(con, rfq_id)
+    new = "declined" if declined else "replied_needs_review" if needs_review else "quote_received"
+    if r["status"] == "replied_needs_review" and new == "quote_received":
+        with tx(con):
+            _rfq_move(con, r, new, by, reason, last_reply_at_utc=now_utc())
+        return new
+    if r["status"] in (new, "quote_received", "replied_needs_review"):
         with tx(con):
             con.execute("INSERT INTO ext_rfq_events(rfq_id,event_at_utc,actor,old_status,new_status,reason) "
                         "VALUES (?,?,?,?,?,?)", (rfq_id, now_utc(), by, r["status"], r["status"], reason))
@@ -600,7 +646,7 @@ def rfq_record_reply(con, rfq_id, by, declined=False, reason="reply received"):
     if r["status"] not in ("sent", "no_response"):
         raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; a reply can only be recorded after it was sent")
     with tx(con):
-        _rfq_move(con, r, new, by, reason)
+        _rfq_move(con, r, new, by, reason, last_reply_at_utc=now_utc())
     return new
 
 

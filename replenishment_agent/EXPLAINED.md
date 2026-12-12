@@ -12,6 +12,17 @@ Written from the real code on 2026-11-29. Every claim names the file and functio
 
 ---
 
+> **Update 2026-12-12 (v4).** Some corrections below are now fixed in the code:
+> - **Correction 1 is fixed:** `run_procurement_demo.py` runs again.
+> - **Correction 4 is fixed:** purchase-order emails obey the kill switch, the test override and the allowlist, and
+>   use a person-verified contact first.
+> - **Correction 5 is fixed:** the docs no longer say "after 3 orders".
+> - **Correction 7 is fixed:** a real email now goes only to a contact a person verified.
+>
+> There are now **103 tests**. v4 also adds the agent sending approved RFQs by itself, reading replies (bounces,
+> auto-replies, matching, draft quotes), the website-form helper, and documents (upload, search, questions). See
+> README.md "v4", HANDOVER.md "v4" and SEND_SETUP.md. Real SMTP / IMAP is still **not tested** against a real server.
+
 ## Corrections (things that were wrong or outdated)
 
 1. **`run_procurement_demo.py` is broken.** Earlier it was said that "both demos run". That is no longer true. The v3 change made `rfq.send_rfq` return a dict, but line 97 of this older demo still does `out.startswith("manual")`, so it crashes at step 3.

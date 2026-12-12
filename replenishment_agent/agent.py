@@ -197,7 +197,10 @@ class ReplenishmentAgent:
         if po["status"] != "approved":
             raise wf.WorkflowError(f"purchase order is {po['status']}; expected ('approved',)")
         name = self.con.execute("SELECT supplier_name FROM suppliers WHERE supplier_id=?", (po["supplier_id"],)).fetchone()[0]
-        c = self.cfg.contacts.get(po["supplier_id"], {})
+        c = dict(self.cfg.contacts.get(po["supplier_id"], {}))
+        db_c = rfq.contact_for(self.con, self.env_id, po["supplier_id"], {})      # a person-verified email wins
+        if db_c["channel"] == "email" and db_c["recipient"]:
+            c.update(email=db_c["recipient"], language=db_c["language"])
         lines = [dict(material=r["material_reference"].removeprefix("MAT:"), qty=r["quantity_base_units"],
                       unit=r["base_unit_snapshot"], delivery_date=r["expected_delivery_date"],
                       price_egp=r["quoted_price_piastres"] / 100 * (1000 / r["price_basis_quantity_base_units"]
@@ -211,7 +214,9 @@ class ReplenishmentAgent:
         if c.get("email"):
             st = mailer.send_email(self.con, "purchase_order", po["po_number"], c["email"], subject, body)
             if st == "failed":
-                raise wf.WorkflowError("email failed; see ext_outbox.error")
+                err = self.con.execute("SELECT error FROM ext_outbox WHERE ref=? ORDER BY message_id DESC LIMIT 1",
+                                       (po["po_number"],)).fetchone()
+                raise wf.WorkflowError(f"email not sent: {err[0] if err else 'see ext_outbox.error'}")
             reason = "emailed to supplier" if st == "sent" else "DRY RUN: PO email written to outbox only"
         else:
             path = mailer.save_manual(self.con, "purchase_order", po["po_number"], c.get("website"), subject, body)

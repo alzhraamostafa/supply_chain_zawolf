@@ -1,4 +1,4 @@
-# Replenishment Agent API (v3)
+# Replenishment Agent API (v4)
 
 For the team building the production website. The website talks to the agent **only** through this JSON API.
 Interactive docs with every field: `http://<host>:8000/docs`. A bare test page: `http://<host>:8000/`.
@@ -25,6 +25,9 @@ Every rule below is enforced inside the agent, not in the website. The website c
 | Quote units: chemicals per `kg` or `ton`; packaging per `piece` or `1000` | 422 |
 | Goods receipts may be partial and never exceed what is still open | 422 |
 | Approving a purchase request or PO needs a role at least as high as the approval band (policy.json) | 403 |
+| v4, real email (`smtp`): kill switch off, sandbox opt-in, address on the allowlist AND verified by a person, hourly/daily limits | 403 |
+| v4: an RFQ whose send started but did not finish is blocked until a person checks the Sent folder | 409 |
+| v4: a parsed reply is a DRAFT quote; only a person confirms it, and only confirmed quotes reach a PO | 403 / (not used) |
 
 ### Who is calling (authentication assumption)
 
@@ -67,8 +70,11 @@ website team. Missing headers return 401, and a role that may not act returns 40
 ### Status flows
 
 ```
-RFQ:       draft -> pending_approval -> approved -> sent -> quote_received | no_response | declined | cancelled
-           (approved -> pending_approval when edited; no_response -> quote_received when a late reply arrives)
+RFQ:       draft -> pending_approval -> approved -> sent -> quote_received | replied_needs_review | no_response
+                                                          | declined | bounced | cancelled
+           (approved -> pending_approval when edited; no_response -> quote_received when a late reply arrives;
+            replied_needs_review -> quote_received when a person confirms the draft quote;
+            bounced is final: a resend is a NEW RFQ via POST /rfq/{id}/redo, approved again)
 PO:        draft -> approved -> sent -> partially_received -> received | cancelled           (po_status)
 delivery:  sent -> confirmed_by_supplier -> shipped -> in_transit -> partially_received -> received
            delayed = past its ETA and not fully received                                   (tracking_status)
@@ -166,6 +172,16 @@ For asking many companies at once. The person reviews the list, then:
              {"rfq_id": 10, "ok": false, "error": "maker and checker must be different people (you edited this RFQ)"}]}
 ```
 Every RFQ still passes every rule on its own, and one refusal does not stop the others. `send-batch` returns one send result per RFQ (see below).
+v4: every `send-batch` result has `status`: `sent` | `manual_pending` | `refused` (a rule; nothing left) | `failed`
+(mail server; nothing marked sent). Real emails are `send_pause_seconds` apart.
+```json
+{"results": [{"rfq_id": 9, "ok": true, "status": "sent", "mode": "smtp", "to": "sales@nile-chem.example",
+              "message_id": "<1797...RFQ-3-00009@ourcompany.com>", "rfq_status": "sent"},
+             {"rfq_id": 10, "ok": false, "status": "refused",
+              "error": "RFQ-3-00010: sales@new-co.example is not a VERIFIED contact of CO-00012. ..."},
+             {"rfq_id": 11, "ok": false, "status": "failed",
+              "error": "RFQ-3-00011: SMTP send failed at login (login refused: ...); RFQ stays approved, nothing marked sent"}]}
+```
 
 ### POST /rfq/{id}/send (buyer)
 What happens depends on `send_mode` in messaging.json (see `GET /health`):
@@ -174,7 +190,14 @@ What happens depends on `send_mode` in messaging.json (see `GET /health`):
 |---|---|---|---|
 | `simulated` (default) | written to outbox only | written to outbox only | written to outbox only |
 | `mailto` | returns `link` (`mailto:`): the person opens it and presses Send | returns `link` (`https://wa.me/...`) | text returned, then call `mark-sent` |
-| `smtp` | sent by company SMTP, only to `recipient_allowlist` | returns `link` | text returned, then call `mark-sent` |
+| `smtp` | sent by company SMTP, only to a **verified** address on `recipient_allowlist` (v4) | returns `link` | text returned, then call `mark-sent` |
+
+v4: the email is ONE message, supplier's language first and the other below, plain text + HTML (Arabic right-to-left),
+subject `RFQ-3-00009 - Request for quotation / طلب عرض سعر`, Reply-To the procurement mailbox. The `message_id` is
+stored on the RFQ and used to match the reply. Refusals (403, nothing sent, RFQ stays approved):
+`kill switch is ON`, `sandbox/demo` (needs env `AGENT_RFQ_SEND_MODE=smtp`), `not on recipient_allowlist`,
+`not a VERIFIED contact`, `send_limit_per_hour` / `send_limit_per_day`. A mail-server failure is 409 (`SendFailed`),
+also with nothing marked sent.
 
 ```json
 {"mode": "mailto", "status": "sent", "to": "sales@nile-chem.example",
@@ -321,6 +344,94 @@ actual lead time (receipt date − sent date) is stored and blended into plannin
 ```json
 {"goods_receipt_id": 10, "order": {"po_status": "partially_received", "lines": [{"received_qty": 500000, "remaining_qty": 500000, "...": "..."}]}}
 ```
+
+## v4: mail, replies, forms, documents
+
+### GET /mail/status
+Every sending switch and warning, for a settings page. Nothing secret (passwords only show as set / not set).
+```json
+{"rfq_send_mode": "smtp", "rfq_send_mode_set_in": "env", "mailer_mode": "dry_run", "send_enabled": true,
+ "test_recipient_override": null, "recipient_allowlist": ["@nile-chem.example"], "send_limit_per_hour": 10,
+ "send_limit_per_day": 50, "send_pause_seconds": 5.0, "from_address": "procurement@ourcompany.com",
+ "smtp_host": "smtp.office365.com", "smtp_password_set": true, "imap_reading": true, "environment": "replenishment_demo",
+ "sandbox": true, "real_emails_last_hour": 2, "real_emails_last_24h": 7,
+ "warnings": ["RFQs go out by SMTP but mailer mode is dry_run: purchase-order emails and alerts are still only written to outbox/"]}
+```
+
+### POST /mail/check (buyer)
+Logs in to SMTP and IMAP and sends nothing. Each part has `ok`, the `step` that failed, and a plain-language `detail`.
+```json
+{"smtp": {"ok": false, "step": "login", "detail": "login refused: wrong user / password, or the provider blocks password login. Microsoft 365: an admin must enable 'Authenticated SMTP' ..."},
+ "imap": {"ok": true, "step": "done", "detail": "logged in to outlook.office365.com, folder INBOX has 214 messages"},
+ "note": "logins only; nothing was sent"}
+```
+
+### POST /mail/poll (buyer)
+Reads new mail now (IMAP, or `.eml` files in `inbox/`). Each email is handled once. Messages stay unread for people.
+```json
+{"read": 3, "needs_person": 1,
+ "log": ["'Re: our prices': draft quote 14 for RFQ-3-00009 (2/2 lines, parser, confidence high) -> RFQ quote_received",
+         "'Undelivered Mail Returned to Sender': RFQ-3-00010: BOUNCED (550 5.1.1 User unknown)",
+         "'prices': not matched to any RFQ: needs a person"]}
+```
+Matching order: `In-Reply-To` / `References` = the RFQ's stored `message_id`; then the RFQ number in the **subject**.
+The sender must be the RFQ's address or the same company domain (free mail such as gmail.com does not count).
+Anything else goes to the "needs a person" list. A bounce marks the RFQ `bounced` and raises a critical alert. An
+auto-reply is logged and ignored. A draft quote with missing items, a unit doubt, or AI reading makes the RFQ
+`replied_needs_review`; its `review_flags` say why.
+
+### GET /replies/unmatched · POST /replies/{inbox_id}/assign (buyer) · POST /replies/{inbox_id}/dismiss (buyer)
+```json
+[{"inbox_id": 7, "received_at_utc": "2026-07-03T09:12:00Z", "sender": "Ahmed <ahmed@gmail.com>", "subject": "prices",
+  "kind": "reply", "rfq_id": null, "outcome": "not matched to any RFQ: needs a person", "preview": "Dear sir ..."}]
+```
+`assign` with `{"rfq_id": 9}` reads the email into a DRAFT quote for that RFQ (person recorded). `dismiss` with
+`{"note": "spam"}` closes it.
+
+### POST /rfq/{id}/send-reset (buyer) · POST /rfq/{id}/redo (buyer)
+* `send-reset` `{"note": "not in the Sent folder"}`: clears a send that started but did not finish (409 otherwise).
+  If it **is** in the Sent folder, call `mark-sent` instead.
+* `redo` `{"recipient": "right@address.example"}` for a `bounced` / `no_response` RFQ: creates a NEW RFQ
+  (pending approval, another person approves it). A bounced original becomes `cancelled`.
+```json
+{"old": {"rfq_id": 10, "status": "cancelled", "bounce_reason": "550 5.1.1 User unknown"},
+ "new": {"rfq_id": 15, "status": "pending_approval", "recipient": "right@address.example"}}
+```
+
+### POST /companies/{id}/verify (buyer)
+A person checked the company and its contact details. Only verified addresses receive real email.
+(Registered suppliers: `POST /suppliers/{id}/contacts` records a verified contact.)
+
+### POST /suppliers/{party_id}/form-prefill/enable (buyer) · POST /rfq/{id}/form-prefill (buyer)
+The optional helper for a supplier's **own** website form. Off until enabled per supplier. For an approved web-form RFQ
+it reads `robots.txt`, reads the form, and writes a fill sheet. **It never submits.** Directory sites are refused (403).
+```json
+{"path": ".../outbox/RFQ-3-00008_FORM.html", "form_url": "https://supplier.example/contact", "captcha": true,
+ "fields": [{"name": "fullname", "label": "Your name", "what": "name", "value": "Sara (Procurement)"},
+            {"name": "msg", "label": "Message", "what": "message", "value": "Dear ..."}],
+ "note": "NOT submitted. Open the form, paste each value, check it, press Submit yourself, then rfq-mark-sent. The form has a CAPTCHA: a person must solve it."}
+```
+
+### Documents (RAG): POST /documents · GET /documents · GET /documents/search · POST /documents/ask
+Upload as `multipart/form-data`: `file`, and optionally `kind` (quote | price_list | spec | coa | msds | contract |
+other), `supplier_id`, `rfq_id`, `material`. Roles: buyer, procurement_manager, warehouse. Limit 25 MB.
+Accepted: PDF (with text), .docx, .xlsx, .csv, .txt/.md, .html, .eml. Photos and scanned PDFs are stored as
+`no_text` (nothing to search).
+```json
+{"document_id": 4, "file_name": "nile_chem_quote.pdf", "status": "indexed", "chunks": 3, "text_chars": 2140, "note": null}
+```
+`GET /documents/search?q=glycerin moq&k=5` → ranked passages (`ref` like `D4#2` = document 4, chunk 2).
+`POST /documents/ask` `{"question": "What MOQ did Nile Chem give for glycerin?"}`:
+```json
+{"answer": "The MOQ is 200 kg [D4#2].", "method": "ai (checked against the passages)", "refused": null,
+ "sources": [{"ref": "D4#2", "file_name": "nile_chem_quote.pdf", "page": 1, "text": "..."}]}
+```
+The AI answers only from the passages and must cite them. If it cites a passage it was not given, or writes a number
+that isn't in the cited passages, its answer is refused (`refused` says why) and the passages are returned instead.
+With no AI configured, `method` is `search only` and `answer` lists the best passages.
+
+### POST /documents/{id}/as-quote (buyer)
+`{"rfq_id": 9}`: reads a quote file into a **draft** quote for that (sent) RFQ, like an email reply.
 
 ## Other
 * `GET /health`: environment, data date, business clock, RFQ send mode.

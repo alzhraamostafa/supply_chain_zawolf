@@ -40,7 +40,7 @@ SIMULATED send. Level 1 autonomy: the agent prepares, humans decide, nothing lea
 | Reading replies (EN/AR, pipe format or free text), confirmation, comparison | Done, tested |
 | PO from the best confirmed quote, emailed (dry run) | Done, tested |
 | Delivery tracking: events, shipped quantities, durations, late/short/unconfirmed, scorecard | Done, tested |
-| Observed lead times replace history lead times after 3 delivered orders | Done |
+| Observed lead times replace history lead times after 3 delivered orders | Done (changed in v3: blended in from the first delivered order) |
 | Real SMTP/IMAP, carrier tracking APIs, LLM quote extraction, JavaScript sites (Playwright) | Written, NOT tested live |
 | 37 automated tests | Passing |
 
@@ -99,3 +99,59 @@ Negotiation agent, Copilot, RAG over policies, quote PDF/Excel attachment extrac
   either on in directories.json. Until then, copy the lists into a CSV and import it.
 - Automatic WhatsApp sending needs the WhatsApp Business API (Meta account, approved message templates). Not built.
 - Load real supplier contacts (`POST /suppliers/{id}/contacts` or suppliers_contacts.json).
+
+## v4: the agent sends approved RFQs, reads replies, accepts documents (added 2026-12-12)
+
+TESTED = automatic test or demo proves it. WRITTEN BUT NOT TESTED = code exists, never run against the real thing.
+SIMULATED = runs only against a fake.
+
+| Item | State |
+|---|---|
+| One bilingual email per RFQ (supplier's language first), plain text + HTML right-to-left, subject with RFQ number, Reply-To, stored Message-ID | TESTED with a fake SMTP server (Arabic round trip included) |
+| Pre-send checks: kill switch (file + `AGENT_SEND_ENABLED=0`), sandbox needs explicit mode, allowlist, VERIFIED contact, hourly / daily limits, from_address, password variable | TESTED (+ mutation tests for allowlist and kill switch) |
+| Crash-safe send: "send started" committed before the email leaves; a lost connection while sending blocks the RFQ until a person checks the Sent folder (`rfq-mark-sent` / `rfq-send-reset`) | TESTED |
+| SMTP failure leaves the RFQ approved; the password never appears in errors, logs, outbox files or the database | TESTED |
+| Batch: sent / manual_pending / refused / failed per RFQ, continues after a failure, pause between emails (CLI + `POST /rfq/send-batch`) | TESTED |
+| `mail-check` (logins only) with plain-language errors (DNS, port, TLS, Microsoft 365 SMTP AUTH, Google App Password) | TESTED with fakes; real servers NOT tried |
+| `send-status` / `GET /mail/status` with warnings for inconsistent combinations | TESTED |
+| Purchase-order emails obey kill switch, test override and allowlist; a person-verified contact is used first | TESTED with a fake SMTP |
+| Reading the mailbox: IMAP with PEEK (stays unread), last `lookback_days`, each message once | SIMULATED (fake IMAP); real IMAP NOT tried |
+| Bounce → `bounced` + critical alert, never re-sent; `rfq-redo` = new RFQ needing approval | TESTED |
+| Reply matching: In-Reply-To / References, then RFQ number in the subject; sender = RFQ address or same company domain (not free mail); else "needs a person" | TESTED |
+| Auto-replies ignored | TESTED |
+| Draft quote with confidence and review flags (missing items, per-piece price for a chemical, per-kg price for packaging, unit not stated, AI-read) → `quote_received` or `replied_needs_review` | TESTED |
+| A draft quote never reaches a PO before a person confirms it; confirming moves `replied_needs_review` → `quote_received` | TESTED |
+| Supplier's own website form: fill sheet, off by default, robots.txt respected, directories refused, never submits, CAPTCHA reported | TESTED with a fake web page |
+| Documents (RAG): PDF / Word / Excel / CSV / text / HTML / email upload, scanned files marked `no_text`, duplicates stored once, BM25 search in English and Arabic, answers with sources, AI answers with unknown numbers or sources refused, quote file → draft quote | TESTED (AI part with a fake model; real Gemini answers NOT tried) |
+| `run_demo.py`: approve → send through a MOCK SMTP server → reply email in inbox/ → draft quote → person confirms → PO | TESTED (demo); original database hash unchanged |
+| `run_procurement_demo.py` crash at line 97 (send result is now a dict) | Fixed; demo runs |
+| Bug found: a supplier product name with "%" (e.g. "SLES 70% Surfactant") made the RFQ text check refuse the RFQ | Fixed: the RFQ's own product names are ignored by the % rule; tested |
+| 103 automated tests (75 before + 28 new) | Passing |
+
+### Assumptions made in v4 (confirm or correct)
+1. **Sandbox rule:** an environment whose name contains demo / sandbox / test (the default `replenishment_demo` does)
+   sends real email only when `AGENT_RFQ_SEND_MODE=smtp` is set in that cmd window, or `allow_send_in_sandbox` is true.
+2. **Verified contact** = recorded by a person with `contact-add` (registered suppliers), `company-verify` / a CSV
+   `verified_by` (directory companies), or `"verified_by"` in suppliers_contacts.json. The test override skips this
+   check because nothing reaches the supplier.
+3. **One email per RFQ**, and an RFQ already holds all of one supplier's materials of a purchase request. Suppliers
+   asked about several separate requests get several emails.
+4. **Reply sender check:** the RFQ's address, the test address it went to, or the same company domain. Gmail /
+   Yahoo / Hotmail etc. addresses must match exactly, because many Egyptian suppliers use them.
+5. **Needs review** whenever the parser is not certain: any item without a price, a unit doubt, a unit not stated
+   (read as per kg / per piece), or reading by the AI. Better to ask a person too often than to trust a wrong unit.
+6. **Limits** count real emails (RFQs and purchase orders) in `ext_outbox`: 10 per hour, 50 per day by default (invented).
+7. **Lost connection while sending** is treated as "maybe delivered" and blocks the RFQ. A server refusal (login,
+   recipient, data) is treated as "not delivered", and the RFQ can be sent again.
+8. **IMAP reads, never marks:** messages stay unread for the people who use the mailbox; the agent remembers what it
+   handled. Mail older than `lookback_days` (14) is not read.
+9. Microsoft 365 with SMTP AUTH turned off needs OAuth2 for SMTP / IMAP. That is NOT built.
+10. **Documents:** a copy is kept in `documents/` next to the database file. Search is keyword ranking (BM25), not AI
+    embeddings: exact names, codes and numbers work well, synonyms less so. Scanned PDFs and photos need OCR (not built).
+11. Business directories' forms are never automated (their terms; Yellow Pages refused automated access on 2026-11-29).
+
+### Before real use (v4)
+- Ask IT the 7 questions at the top of SEND_SETUP.md (provider, mailbox, SMTP AUTH allowed, IMAP, SPF / DKIM).
+- Run `mail-check`, then stage 3 of SEND_SETUP.md (first real email to your own mailbox).
+- Record and verify each supplier's email (`contact-add ... --by NAME`); fill the allowlist.
+- Decide who may approve and who may send (roles in `workflow.ROLE_RANK`, enforced by the website through X-Role).

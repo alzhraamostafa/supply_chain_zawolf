@@ -94,7 +94,7 @@ def main():
     for rid in ids:
         rfq.approve_rfq(ag.con, rid, "buyer")
         out = rfq.send_rfq(ag.con, rid, "buyer", mailer)
-        if out.startswith("manual"):
+        if out["status"] == "manual_pending":
             rfq.mark_sent(ag.con, rid, "buyer")
     for r in ag.con.execute("SELECT rfq_number, supplier_id, channel, status, (SELECT COUNT(*) FROM ext_rfq_lines l "
                             "WHERE l.rfq_id=r.rfq_id) FROM ext_rfqs r"):

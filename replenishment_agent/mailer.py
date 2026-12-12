@@ -5,11 +5,18 @@ mode "dry_run" (default): every message is written to outbox/ as an .eml file an
 mode "live":              email goes out over SMTP, replies are read over IMAP, webhooks are posted.
 Set it in messaging.json ("mode") or with the environment variable AGENT_SEND_MODE=live.
 Passwords and tokens come ONLY from environment variables, never from files in the project.
+
+v4: the kill switch (sender.sending_enabled) also stops live PO emails, alerts and webhooks (they go to outbox/).
+    Purchase-order emails obey test_recipient_override and recipient_allowlist like RFQs.
+    Reading the mailbox (IMAP) no longer needs mode live: set imap.enabled true (or AGENT_IMAP_ENABLED=1).
+    Messages are read with PEEK (they stay unread for the people who use the mailbox) from the last
+    imap.lookback_days days, and each one is handled once (by its Message-ID).
 """
 from __future__ import annotations
-import email, email.policy, imaplib, json, os, re, smtplib
+import email, email.policy, imaplib, json, os, re, smtplib, ssl
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import make_msgid, parsedate_to_datetime
+from email.utils import make_msgid, parseaddr, parsedate_to_datetime
 
 from db import now_utc, tx
 
@@ -30,7 +37,15 @@ class Mailer:
 
     @property
     def live(self) -> bool:
-        return self.mode == "live"
+        """Real sending of PO emails / alerts / webhooks: mode live AND the kill switch is off."""
+        import sender
+        return self.mode == "live" and sender.sending_enabled(self.cfg)
+
+    @property
+    def reads_imap(self) -> bool:
+        i = self.cfg.get("imap", {})
+        return bool(i.get("host")) and (self.mode == "live" or i.get("enabled") is True or
+                                        os.environ.get("AGENT_IMAP_ENABLED", "").lower() in ("1", "true", "yes"))
 
     # ------------------------------------------------------------------ outgoing
     def _log(self, con, kind, ref, channel, recipient, subject, body, status, path=None, error=None):
@@ -40,7 +55,7 @@ class Mailer:
                               (kind, ref, channel, recipient, subject, body, status, path, error, now_utc()))
         return cur.lastrowid
 
-    def _write_eml(self, msg: EmailMessage, ref: str) -> str:
+    def write_eml(self, msg: EmailMessage, ref: str) -> str:
         os.makedirs(self.outbox, exist_ok=True)
         path = os.path.join(self.outbox, f"{now_utc()[:19].replace(':', '')}_{_safe(ref)}.eml")
         with open(path, "wb") as f:
@@ -48,25 +63,36 @@ class Mailer:
         return path
 
     def send_email(self, con, kind, ref, to, subject, body) -> str:
-        """Returns the status written to ext_outbox: dry_run | sent | failed."""
+        """Returns the status written to ext_outbox: dry_run | sent | failed.
+        Purchase orders: test_recipient_override redirects them; without it the address must be on the allowlist."""
+        import sender
+        if kind == "purchase_order" and self.live:
+            over = sender.test_override(self.cfg)
+            if over:
+                subject, to = f"[TEST - real recipient {to or 'none'}] {subject}", over
+            elif to and not sender._allowed(to, self.cfg.get("recipient_allowlist", [])):
+                self._log(con, kind, ref, "email", to, subject, body, "failed",
+                          error=f"refused: {to} is not on recipient_allowlist; nothing was sent")
+                return "failed"
         msg = EmailMessage()
         msg["From"], msg["To"], msg["Subject"] = self.from_addr, to or "undisclosed", subject
         msg["Message-ID"] = make_msgid(domain="replenishment-agent")
         msg.set_content(body)
-        path = self._write_eml(msg, ref)
+        path = self.write_eml(msg, ref)
         if not self.live or not to:
             self._log(con, kind, ref, "email", to, subject, body, "dry_run", path)
             return "dry_run"
         s = self.cfg.get("smtp", {})
         try:
-            with smtplib.SMTP(s["host"], int(s.get("port", 587)), timeout=30) as smtp:
-                if s.get("starttls", True):
-                    smtp.starttls()
+            conn, use_ssl = sender._smtp_open(s, getattr(self, "smtp_factory", None))
+            with conn as smtp:
+                if not use_ssl and s.get("starttls", True):
+                    sender._starttls(smtp)
                 if s.get("user"):
                     smtp.login(s["user"], os.environ.get(s.get("password_env", "AGENT_SMTP_PASSWORD"), ""))
                 smtp.send_message(msg)
-        except Exception as e:                          # keep the record, report the failure
-            self._log(con, kind, ref, "email", to, subject, body, "failed", path, str(e))
+        except Exception as e:                          # keep the record, report the failure (never the password)
+            self._log(con, kind, ref, "email", to, subject, body, "failed", path, sender.scrub(str(e), self.cfg))
             return "failed"
         self._log(con, kind, ref, "email", to, subject, body, "sent", path)
         return "sent"
@@ -87,7 +113,7 @@ class Mailer:
         msg = EmailMessage()
         msg["From"], msg["To"], msg["Subject"] = self.from_addr, to or "undisclosed", subject
         msg.set_content(body)
-        path = self._write_eml(msg, ref)
+        path = self.write_eml(msg, ref)
         self._log(con, kind, ref, channel, to, subject, body, "dry_run", path)
         return path
 
@@ -129,21 +155,52 @@ class Mailer:
             when = parsedate_to_datetime(msg["Date"]).strftime("%Y-%m-%dT%H:%M:%SZ") if msg["Date"] else now_utc()
         except Exception:
             when = now_utc()
-        return dict(key=msg["Message-ID"] or key, subject=str(msg["Subject"] or ""), sender=str(msg["From"] or ""),
-                    date=when, text=self._text_of(msg))
+        try:
+            text = self._text_of(msg)
+        except Exception:                               # broken encoding: keep what can be read
+            text = raw.decode("utf-8", "replace")
+        report = msg.get_content_type() == "multipart/report" or any(
+            p.get_content_type() in ("message/delivery-status", "message/rfc822") for p in msg.walk())
+        if report:                                      # bounce: keep the returned headers (they hold our Message-ID)
+            for p in msg.walk():
+                if p.get_content_type() in ("message/delivery-status", "message/rfc822", "text/rfc822-headers"):
+                    try:
+                        payload = p.get_payload()
+                        text += "\n" + "\n".join(str(x) for x in (payload if isinstance(payload, list) else [payload]))
+                    except Exception:
+                        pass
+        return dict(key=(msg["Message-ID"] or key).strip(), subject=str(msg["Subject"] or ""),
+                    sender=str(msg["From"] or ""), sender_address=parseaddr(str(msg["From"] or ""))[1].lower(),
+                    date=when, text=text, in_reply_to=str(msg["In-Reply-To"] or "").strip(),
+                    references=str(msg["References"] or "").strip(),
+                    auto_submitted=str(msg["Auto-Submitted"] or "").strip().lower(),
+                    auto_reply=bool(msg["X-Autoreply"] or msg["X-Autorespond"] or
+                                    str(msg["Precedence"] or "").lower() in ("auto_reply", "bulk", "junk")),
+                    content_type=msg.get_content_type(), report=report)
 
-    def fetch(self) -> list[dict]:
-        """Live: unread messages from IMAP. Dry run: every .eml file dropped in inbox/ (for testing replies)."""
+    def fetch(self, imap_factory=None, seen=None) -> list[dict]:
+        """IMAP (when reading is on): messages of the last imap.lookback_days days, read with PEEK so they stay
+        unread for people. Otherwise: every .eml file dropped in inbox/ (demo and tests)."""
         out = []
-        if self.live and self.cfg.get("imap", {}).get("host"):
+        if self.reads_imap:
+            import sender
             i = self.cfg["imap"]
-            box = imaplib.IMAP4_SSL(i["host"])
+            box = (imap_factory or getattr(self, "imap_factory", None) or sender._imap_default)(i)
             box.login(i["user"], os.environ.get(i.get("password_env", "AGENT_IMAP_PASSWORD"), ""))
-            box.select(i.get("folder", "INBOX"))
-            _, ids = box.search(None, "UNSEEN")
-            for num in ids[0].split():
-                _, data = box.fetch(num, "(RFC822)")
-                out.append(self._parse(data[0][1], f"imap:{num.decode()}"))
+            box.select(i.get("folder", "INBOX"), readonly=True)
+            since = (datetime.now(timezone.utc) - timedelta(days=int(i.get("lookback_days", 14)))).strftime("%d-%b-%Y")
+            _, ids = box.search(None, "SINCE", since)
+            for num in (ids[0] or b"").split():
+                if seen is not None:                      # headers first: skip messages already handled
+                    _, head = box.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+                    h = next((d[1] for d in head if isinstance(d, tuple)), b"") or b""
+                    mid = email.message_from_bytes(h, policy=email.policy.default)["Message-ID"]
+                    if mid and seen(str(mid).strip()):
+                        continue
+                _, data = box.fetch(num, "(BODY.PEEK[])")
+                raw = next((d[1] for d in data if isinstance(d, tuple)), None)
+                if raw:
+                    out.append(self._parse(raw, f"imap:{num.decode()}"))
             box.logout()
             return out
         if os.path.isdir(self.inbox):

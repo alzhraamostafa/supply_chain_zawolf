@@ -2,7 +2,8 @@
 
 They live next to the simulation tables (prefix ext_) and never modify the sealed history tables.
 Created with CREATE TABLE IF NOT EXISTS, so calling ensure_schema() on every start is safe.
-v2 databases are migrated to v3 once (migrate_rfq_tables), and the migration is safe to run twice.
+v2 / v3 databases are migrated once (migrate_rfq_tables), and the migration is safe to run twice.
+v4 adds: bounced / replied_needs_review RFQ statuses, the inbox log, uploaded documents (rag.py).
 """
 from db import tx
 
@@ -25,7 +26,8 @@ CREATE TABLE IF NOT EXISTS {name}(
     purpose             TEXT NOT NULL DEFAULT 'replenishment' CHECK(purpose IN ('replenishment','sourcing','reminder')),
     reminder_of         INTEGER REFERENCES ext_rfqs(rfq_id),
     status              TEXT NOT NULL CHECK(status IN ('draft','pending_approval','approved','sent','quote_received',
-                                                       'no_response','declined','cancelled')),
+                                                       'replied_needs_review','no_response','declined','bounced',
+                                                       'cancelled')),
     created_by          TEXT NOT NULL,
     created_at_utc      TEXT NOT NULL,
     reply_due_date      TEXT,
@@ -38,7 +40,11 @@ CREATE TABLE IF NOT EXISTS {name}(
     send_mode           TEXT CHECK(send_mode IS NULL OR send_mode IN ('simulated','mailto','smtp','manual')),
     sent_to             TEXT,
     updated_by          TEXT,
-    updated_at_utc      TEXT
+    updated_at_utc      TEXT,
+    message_id          TEXT,                   -- v4: Message-ID of the email, replies are matched by it
+    send_started_at_utc TEXT,                   -- v4: set just before a real send; blocks a second send after a crash
+    bounce_reason       TEXT,                   -- v4: why delivery failed (from the bounce email)
+    last_reply_at_utc   TEXT
 );""",
     "ext_rfq_lines": """
 CREATE TABLE IF NOT EXISTS {name}(
@@ -250,15 +256,76 @@ CREATE TABLE IF NOT EXISTS ext_actual_lead_times(
     recorded_by            TEXT NOT NULL,
     recorded_at_utc        TEXT NOT NULL
 );
+
+-- v4: every email read from the procurement mailbox, what it was, which RFQ it belongs to, what the agent did.
+-- needs_person=1 rows are the "needs a person" list (unmatched / unknown sender): never guessed.
+CREATE TABLE IF NOT EXISTS ext_inbox_messages(
+    inbox_id        INTEGER PRIMARY KEY,
+    environment_id  INTEGER NOT NULL,
+    message_key     TEXT NOT NULL UNIQUE,
+    received_at_utc TEXT NOT NULL,
+    sender          TEXT,
+    subject         TEXT,
+    in_reply_to     TEXT,
+    references_hdr  TEXT,
+    body_text       TEXT NOT NULL,
+    kind            TEXT NOT NULL CHECK(kind IN ('reply','bounce','auto_reply','po_update','other')),
+    rfq_id          INTEGER REFERENCES ext_rfqs(rfq_id),
+    matched_by      TEXT,
+    outcome         TEXT NOT NULL,
+    needs_person    INTEGER NOT NULL DEFAULT 0,
+    resolved_by     TEXT,
+    resolved_at_utc TEXT,
+    resolution      TEXT,
+    created_at_utc  TEXT NOT NULL
+);
+
+-- v4: a person allowed the form helper (formfill.py) for this supplier / company's OWN website form
+CREATE TABLE IF NOT EXISTS ext_form_prefill(
+    party_id        TEXT NOT NULL,
+    environment_id  INTEGER NOT NULL,
+    enabled_by      TEXT NOT NULL,
+    enabled_at_utc  TEXT NOT NULL,
+    PRIMARY KEY(environment_id, party_id)
+);
+
+-- v4: files people upload (quotes, price lists, specs, CoA, MSDS ...). Text is split into chunks for search (rag.py)
+CREATE TABLE IF NOT EXISTS ext_documents(
+    document_id     INTEGER PRIMARY KEY,
+    environment_id  INTEGER NOT NULL,
+    file_name       TEXT NOT NULL,
+    sha256          TEXT NOT NULL,
+    file_type       TEXT NOT NULL,
+    size_bytes      INTEGER NOT NULL,
+    kind            TEXT NOT NULL CHECK(kind IN ('quote','price_list','spec','coa','msds','contract','other')),
+    supplier_id     TEXT,
+    rfq_id          INTEGER REFERENCES ext_rfqs(rfq_id),
+    material        TEXT,
+    status          TEXT NOT NULL CHECK(status IN ('indexed','no_text')),
+    text_chars      INTEGER NOT NULL,
+    note            TEXT,
+    uploaded_by     TEXT NOT NULL,
+    uploaded_at_utc TEXT NOT NULL,
+    full_text       TEXT,
+    UNIQUE(environment_id, sha256)
+);
+CREATE TABLE IF NOT EXISTS ext_document_chunks(
+    chunk_id        INTEGER PRIMARY KEY,
+    document_id     INTEGER NOT NULL REFERENCES ext_documents(document_id),
+    seq             INTEGER NOT NULL,
+    page            INTEGER,
+    text            TEXT NOT NULL
+);
 """
 
 
 ADDED_COLUMNS = {   # columns added after the first release: added to existing databases on start
     "ext_rfq_lines": {"supplier_product_name": "TEXT", "supplier_product_code": "TEXT"},
     "ext_rfq_events": {"old_status": "TEXT"},
-    "ext_quotes": {"environment_id": "INTEGER", "source_note": "TEXT"},
     "ext_quote_lines": {"promised_delivery_date": "TEXT"},
     "ext_companies": {"verified_by": "TEXT", "verified_at_utc": "TEXT"},
+    "ext_quotes": {"environment_id": "INTEGER", "source_note": "TEXT", "confidence": "TEXT", "review_flags": "TEXT",
+                   "inbox_id": "INTEGER", "document_id": "INTEGER"},
 }
 
 
@@ -286,10 +353,11 @@ def _rebuild(con, name, status_map=None):
 
 
 def migrate_rfq_tables(con) -> list[str]:
-    """v2 -> v3. Safe to run any number of times: does nothing once the tables are v3."""
+    """v2 / v3 -> v4. Safe to run any number of times: does nothing once the tables are v4."""
     rfqs, lines = _table_sql(con, "ext_rfqs"), _table_sql(con, "ext_rfq_lines")
     todo = []
-    if rfqs and "pending_approval" not in rfqs:
+    v2 = bool(rfqs) and "pending_approval" not in rfqs
+    if rfqs and (v2 or "replied_needs_review" not in rfqs):       # v2 or v3 -> v4 (new statuses and columns)
         todo.append("ext_rfqs")
     if lines and "purchase_request_line_id INTEGER NOT NULL" in lines:
         todo.append("ext_rfq_lines")
@@ -302,6 +370,7 @@ def migrate_rfq_tables(con) -> list[str]:
         with tx(con):
             if "ext_rfqs" in todo:
                 _rebuild(con, "ext_rfqs", {"quoted": "quote_received"})
+            if v2:
                 con.execute("UPDATE ext_rfqs SET subject_en=subject, body_en=body WHERE language='en' AND body_en IS NULL")
                 con.execute("UPDATE ext_rfqs SET subject_ar=subject, body_ar=body WHERE language='ar' AND body_ar IS NULL")
                 for r in con.execute("SELECT * FROM ext_rfqs").fetchall():

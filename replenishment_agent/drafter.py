@@ -136,10 +136,13 @@ _FORBIDDEN = [
 ]
 
 
-def check_rfq_text(text: str, lang: str) -> list[str]:
+def check_rfq_text(text: str, lang: str, names=()) -> list[str]:
     """Problems that block an RFQ text: a price, a discount / commitment, or the no-commitment sentence removed.
-    The reply-format placeholders ('EGP ____') are fine: they hold no number."""
+    The reply-format placeholders ('EGP ____') are fine: they hold no number.
+    names: product names / codes of the RFQ's own lines (e.g. 'SLES 70% Surfactant'); they are not offers."""
     problems = []
+    for n in sorted((x for x in names if x), key=len, reverse=True):
+        text = (text or "").replace(n, " ")
     if _PRICE.search(text or ""):
         problems.append("contains a price (an RFQ asks for prices, it never states one)")
     for pat, what in _FORBIDDEN:

@@ -1,6 +1,7 @@
 # Replenishment agent (alert -> purchase list -> draft supplier message)
 
-Autonomy level 1: the agent PREPARES. A human approves. "Send" is simulated. Numbers never come from an LLM.
+Autonomy level 1: the agent PREPARES. A human approves. Sending is simulated by default; v4 can email an approved RFQ
+through the company mailbox (see SEND_SETUP.md). Numbers never come from an LLM.
 
 ## Files
 | File | Job |
@@ -140,6 +141,37 @@ python agent.py --db work.db deliveries                                    # ope
 python agent.py --db work.db receive --po 10 --by wael --line 30=500000    # partial goods receipt
 ```
 
+## v4: the agent sends approved RFQs itself, reads the replies, and searches uploaded files
+```
+approved RFQ -> ONE email (supplier's language first, other below; Reply-To; stored Message-ID) via company SMTP
+            -> mailbox read by IMAP (messages stay unread for people) -> bounce | auto-reply | reply
+            -> reply matched by In-Reply-To / References, then the RFQ number in the subject; sender checked
+            -> DRAFT quote (confidence + review flags) -> a person confirms -> only then usable in a PO
+uploaded files (PDF, Word, Excel, CSV, text, email) -> searchable -> questions answered only from them, with sources
+```
+| File | Job |
+|---|---|
+| `sender.py` | Bilingual email, every pre-send check (kill switch, sandbox, allowlist, verified contact, limits), crash-safe send, `mail-check`, `send-status` |
+| `replies.py` | Reading the mailbox: classify, match, sender check, bounce → `bounced`, draft quotes, the "needs a person" list |
+| `formfill.py` | Optional fill sheet for a supplier's OWN website form: off by default, robots.txt checked, never submits |
+| `rag.py` | Documents: upload, text extraction, chunking, BM25 search (English + Arabic), answers with sources and a number check |
+| `SEND_SETUP.md` | Step-by-step setup of real sending for a Windows cmd user, with IT questions and troubleshooting |
+| `tests/test_sending.py` | 28 tests with a fake SMTP server and a fake mailbox (no network) |
+
+```
+python agent.py --db work.db send-status                 # every switch + warnings
+python agent.py --db work.db mail-check                  # SMTP + IMAP login only, nothing sent
+python agent.py --db work.db rfq-send-batch --rfq 9 10 --by sara     # SENT / MANUAL_PENDING / REFUSED / FAILED each
+python agent.py --db work.db inbox                       # read replies now
+python agent.py --db work.db replies-unmatched           # emails a person must decide on
+python agent.py --db work.db reply-assign --id 7 --rfq 9 --by sara
+python agent.py --db work.db rfq-redo --rfq 10 --recipient right@supplier.com --by sara    # after a bounce
+python agent.py --db work.db rfq-send-reset --rfq 9 --by sara       # a send that did not finish, not in Sent folder
+python agent.py --db work.db doc-add --file "quote.pdf" --kind quote --rfq 9 --as-quote --by sara
+python agent.py --db work.db doc-ask --q "What MOQ did Nile Chem give for glycerin?"
+set AGENT_SEND_ENABLED=0                                 # EMERGENCY STOP for every real send
+```
+
 ## Rules it enforces
 - Stock with no opening record is UNKNOWN, never zero.
 - Materials with no RFQ history are listed as "needs sourcing", never ordered.
@@ -155,6 +187,13 @@ python agent.py --db work.db receive --po 10 --by wael --line 30=500000    # par
   link a person presses Send on. Companies marked do_not_contact are never asked.
 - Partial receipts allowed, never more than is open. Supply arriving after the stockout date is not counted as cover.
 - Stock rises only by what the warehouse receives, which defaults to what the supplier says it shipped.
+- v4: a real email goes only to an address a PERSON verified and that is on the allowlist, within hourly / daily
+  limits, never with the kill switch on, and in a sandbox only when the mode is set explicitly for the session.
+  A send that started but did not finish blocks the RFQ until a person checks the Sent folder (no double email).
+- v4: a bounce marks the RFQ `bounced` and alerts; it is never re-sent. A resend is a new RFQ with a new approval.
+- v4: a reply that cannot be matched with certainty (no header or subject match, unknown sender) waits for a person.
+- v4: a reply or a document becomes a DRAFT quote; only a person confirms it. Answers about documents cite their
+  passages, and an AI answer with a number that is not in those passages is refused.
 
 ## Known limits (be honest about these in the meeting)
 - Baseline forecast (recent weekly average), not a trained model. Recorded orders are not true demand.
@@ -163,4 +202,5 @@ python agent.py --db work.db receive --po 10 --by wael --line 30=500000    # par
 - RFQ price and MOQ are read as per kg (chemicals) / per piece (packaging): confirm with the team.
 - No raw-material stock exists in the history: the demo seed is invented. 39 materials have no supplier history.
 - Approval bands are invented for the simulation.
-- The optional LLM call is untested here (no API key); the guardrail around it is tested.
+- The Gemini connection was tested with a real key (letters); Google-Search company discovery hit the free quota (429).
+- v4 real SMTP / IMAP is NOT tested against a real mail server: only fake servers. See SEND_SETUP.md, stage 3.

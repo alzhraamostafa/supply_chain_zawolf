@@ -17,8 +17,9 @@ from mailer import Mailer
 from notify import Notifier
 from sender import RFQSender
 
-RFQ_TAG = re.compile(r"\bRFQ-\d+-\d{5}\b")
-PO_TAG = re.compile(r"\bPO-\d+-\d{5}\b")
+DOC_KINDS = ("quote", "price_list", "spec", "coa", "msds", "contract", "other")
+
+from replies import PO_TAG, RFQ_TAG          # kept here for old callers
 
 
 def services(ag):
@@ -27,7 +28,8 @@ def services(ag):
 
 
 def rfq_sender(ag, mailer=None):
-    return RFQSender(ag.cfg.messaging, mailer or Mailer(ag.cfg.messaging))
+    return RFQSender(ag.cfg.messaging, mailer or Mailer(ag.cfg.messaging), contacts=ag.cfg.contacts,
+                     environment=ag.cfg.environment)
 
 
 def materials(ag):
@@ -36,45 +38,9 @@ def materials(ag):
 
 # ------------------------------------------------------------------ inbox: replies to RFQs and POs
 def poll_inbox(ag, mailer, notifier, llm=None) -> list[str]:
-    log = []
-    for m in mailer.fetch():
-        if ag.con.execute("SELECT 1 FROM ext_inbox_seen WHERE message_key=?", (m["key"],)).fetchone():
-            continue
-        handled = "ignored"
-        hay = m["subject"] + "\n" + m["text"]
-        r_tag, p_tag = RFQ_TAG.search(hay), PO_TAG.search(hay)
-        if r_tag:
-            row = ag.con.execute("SELECT rfq_id, supplier_id FROM ext_rfqs WHERE rfq_number=?", (r_tag.group(0),)).fetchone()
-            if row:
-                res = quotes.ingest(ag.con, row[0], m["text"], f"email:{m['sender']}", m["date"], llm=llm)
-                notifier.quote(r_tag.group(0), row[1], res["lines"])
-                handled = (f"{r_tag.group(0)}: supplier DECLINED" if res["declined"] else
-                           f"quote {res['quote_id']} for {r_tag.group(0)} ({res['lines']}/{res['of']} lines, {res['method']})")
-        elif p_tag:
-            row = ag.con.execute("SELECT purchase_order_id FROM purchase_orders WHERE po_number=?", (p_tag.group(0),)).fetchone()
-            if row:
-                sup = ag.con.execute("SELECT supplier_id FROM purchase_orders WHERE purchase_order_id=?", (row[0],)).fetchone()[0]
-                lines = []
-                for r in ag.con.execute("SELECT purchase_order_line_id, material_reference, base_unit_snapshot "
-                                        "FROM purchase_order_lines WHERE purchase_order_id=?", (row[0],)).fetchall():
-                    mat = r[1].removeprefix("MAT:")
-                    s_name, s_code = scraper.supplier_name_for(ag.con, sup, mat)
-                    lines.append(dict(purchase_order_line_id=r[0], material=mat, unit=r[2],
-                                      supplier_name=s_name, supplier_code=s_code))
-                st = tracking.parse_status_email(m["text"], lines)
-                if st["status"]:
-                    tracking.record(ag.con, row[0], st["status"], "supplier_email", at=m["date"],
-                                    source=f"email:{m['sender']}", carrier=st["carrier"],
-                                    tracking_number=st["tracking_number"], eta=st["eta"], shipped=st["shipped"],
-                                    note=m["subject"][:200])
-                    handled = f"{p_tag.group(0)} -> {st['status']}"
-                else:
-                    handled = f"{p_tag.group(0)}: no status recognised, left for a person"
-        with tx(ag.con):
-            ag.con.execute("INSERT INTO ext_inbox_seen(message_key,handled_as,seen_at_utc) VALUES (?,?,?)",
-                           (m["key"], handled, now_utc()))
-        log.append(f"{m['subject'][:60]!r}: {handled}")
-    return log
+    """Read new mail: bounces, auto-replies, RFQ replies (draft quotes), PO updates. See replies.py."""
+    import replies
+    return replies.poll(ag, mailer, notifier, llm)
 
 
 def watch(ag, today=None, scrape=False) -> dict:
@@ -168,6 +134,24 @@ def register(sub):
     add("scorecard")
     s = add("watch", ("--today", {}))
     s.add_argument("--scrape", action="store_true")
+    # v4: sending, replies, forms, documents
+    add("mail-check")
+    add("send-status")
+    add("rfq-send-reset", ("--rfq", INT), ("--by", REQ), ("--note", dict(default="checked the Sent folder: not sent")))
+    add("rfq-redo", ("--rfq", INT), ("--by", REQ), ("--recipient", {}), ("--channel", dict(choices=["email", "whatsapp",
+                                                                                                    "web_form", "manual"])))
+    add("replies-unmatched")
+    add("reply-assign", ("--id", INT), ("--rfq", INT), ("--by", REQ))
+    add("reply-dismiss", ("--id", INT), ("--by", REQ), ("--note", dict(default="not a supplier reply")))
+    add("company-verify", ("--id", REQ), ("--by", REQ))
+    add("form-prefill-enable", ("--company", REQ), ("--by", REQ))
+    add("form-prefill", ("--rfq", INT), ("--by", REQ))
+    add("doc-add", ("--file", REQ), ("--by", REQ), ("--kind", dict(default="other", choices=list(DOC_KINDS))),
+        ("--supplier", {}), ("--rfq", dict(type=int)), ("--material", {}),
+        ("--as-quote", dict(action="store_true", help="with --rfq: also read it as the supplier's quote (draft)")))
+    add("doc-list")
+    add("doc-search", ("--q", REQ), ("--k", dict(type=int, default=5)))
+    add("doc-ask", ("--q", REQ), ("--k", dict(type=int, default=5)))
 
 
 def _qty(q, unit):
@@ -299,8 +283,14 @@ def handle(a, ag) -> bool:
         for r in rfq.approve_batch(c, a.rfq, a.by):
             print(r)
     elif cmd == "rfq-send-batch":
-        for r in rfq.send_batch(c, a.rfq, a.by, rfq_sender(ag), sent_on=ag.today):
-            print({k: r.get(k) for k in ("rfq_id", "ok", "mode", "to", "link", "error")})
+        res = rfq.send_batch(c, a.rfq, a.by, rfq_sender(ag), sent_on=ag.today)
+        for r in res:
+            print(f"  RFQ {r['rfq_id']:<4} {r['status'].upper():15} " + (f"{r.get('mode')} to {r.get('to')}" if r["ok"]
+                                                                       else r.get("error", "")))
+            if r.get("link"):
+                print(f"       link: {r['link'][:120]}")
+        print("summary: " + ", ".join(f"{k} {sum(r['status'] == k for r in res)}"
+                                       for k in ("sent", "manual_pending", "refused", "failed")))
     elif cmd == "rfq-submit":
         wf.rfq_submit(c, a.rfq, a.by); print("pending approval")
     elif cmd == "rfq-cancel":
@@ -399,6 +389,80 @@ def handle(a, ag) -> bool:
             f = lambda v, suf="": "-" if v is None else f"{v}{suf}"
             print(f"{s['supplier_id']:10} {s['orders']:6} {s['delivered']:5} {f(s['avg_confirm_days']):>9} "
                   f"{f(s['avg_lead_days']):>6} {f(s['lead_sd']):>4} {f(s['on_time_pct'], '%'):>7} {f(s['fill_rate_pct'], '%'):>5}")
+    elif cmd == "mail-check":
+        import sender as snd
+        res = snd.check_connections(ag.cfg.messaging)
+        for part in ("smtp", "imap"):
+            r = res[part]
+            print(f"{part.upper():5} {'OK    ' if r['ok'] else 'FAILED'} (step: {r['step']}) {r['detail']}")
+        print("Nothing was sent to anyone.")
+    elif cmd == "send-status":
+        import sender as snd
+        st = snd.send_status(ag.cfg.messaging, c, ag.cfg.environment)
+        for k, v in st.items():
+            if k != "warnings":
+                print(f"  {k:26} {v}")
+        print("\nWARNINGS:" if st["warnings"] else "\nno warnings")
+        for w in st["warnings"]:
+            print("  !", w)
+    elif cmd == "rfq-send-reset":
+        wf.rfq_send_reset(c, a.rfq, a.by, a.note); print("unfinished send cleared; the RFQ can be sent again")
+    elif cmd == "rfq-redo":
+        new = rfq.redo(c, a.rfq, a.by, a.recipient, a.channel, today=ag.today,
+                       reply_days=ag.cfg.messaging.get("rfq_reply_days", 3))
+        print(f"new RFQ #{new} pending approval (another person approves it: rfq-approve --rfq {new} --by NAME)")
+    elif cmd == "replies-unmatched":
+        import replies
+        rows = replies.unmatched(c, ag.env_id)
+        for r in rows:
+            print(f"#{r['inbox_id']:<4} {r['received_at_utc'][:16]} {r['sender'][:35]:35} {r['subject'][:40]:40}\n"
+                  f"       {r['outcome']}")
+        print(f"{len(rows)} message(s) need a person: reply-assign --id N --rfq M --by NAME, or reply-dismiss")
+    elif cmd == "reply-assign":
+        import replies
+        mailer, notifier = services(ag)
+        print(replies.assign(c, a.id, a.rfq, a.by, actor, ag.llm, notifier)["detail"])
+    elif cmd == "reply-dismiss":
+        import replies
+        replies.dismiss(c, a.id, a.by, a.note); print("dismissed")
+    elif cmd == "company-verify":
+        co.verify(c, ag.env_id, a.id, a.by); print(f"{a.id} verified by {a.by}")
+    elif cmd == "form-prefill-enable":
+        import formfill
+        formfill.enable(c, ag.env_id, a.company, a.by); print(f"form pre-fill enabled for {a.company} by {a.by}")
+    elif cmd == "form-prefill":
+        import formfill
+        res = formfill.prepare(c, a.rfq, a.by, Mailer(ag.cfg.messaging).outbox)
+        print(f"open {res['path']}\n{res['note']}")
+        for f in res["fields"]:
+            print(f"  {f['label'][:30]:30} <- {str(f['value'])[:60]}")
+    elif cmd == "doc-add":
+        import rag
+        res = rag.add_file(c, ag.env_id, a.file, a.by, kind=a.kind, supplier_id=a.supplier, rfq_id=a.rfq,
+                           material=a.material)
+        print({k: res[k] for k in ("document_id", "file_name", "status", "chunks", "text_chars", "note")})
+        if a.as_quote:
+            if not a.rfq:
+                raise SystemExit("--as-quote needs --rfq")
+            q = rag.quote_from_document(c, res["document_id"], a.rfq, actor, ag.llm)
+            print(f"draft quote {q['quote_id']}: {q['lines']}/{q['of']} lines, confidence {q['confidence']}"
+                  + (f"; CHECK: {'; '.join(q['flags'])}" if q["flags"] else "") + " (a person confirms it)")
+    elif cmd == "doc-list":
+        import rag
+        for d in rag.documents(c, ag.env_id):
+            print(f"#{d['document_id']:<4} {d['file_name'][:40]:40} {d['kind']:10} {d['status']:8} "
+                  f"{d['chunks']:>4} chunks  supplier {d['supplier_id'] or '-'}  RFQ {d['rfq_id'] or '-'}")
+    elif cmd == "doc-search":
+        import rag
+        for h in rag.search(c, ag.env_id, a.q, a.k):
+            print(f"[{h['ref']}] {h['file_name']} (page {h['page'] or '-'}, score {h['score']:.2f})\n    "
+                  + h["text"][:300].replace("\n", " "))
+    elif cmd == "doc-ask":
+        import rag
+        res = rag.ask(c, ag.env_id, a.q, ag.llm if ag.llm else None, a.k)
+        print(f"({res['method']})\n{res['answer']}\n\nsources:")
+        for h in res["sources"]:
+            print(f"  [{h['ref']}] {h['file_name']} page {h['page'] or '-'}")
     elif cmd == "watch":
         out = watch(ag, a.today, a.scrape)
         print(out["report"])

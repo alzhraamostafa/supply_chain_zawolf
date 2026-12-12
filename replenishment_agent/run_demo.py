@@ -1,7 +1,9 @@
 """One-command demo of the whole flow on a TEMPORARY COPY of the database (the original is never modified).
 
-  alert -> RFQ draft (en + ar) -> approval -> simulated send -> quote entered -> PO -> shipped -> late alert
-        -> partial receipt -> full receipt -> measured lead time fed back into planning
+  alert -> RFQ draft (en + ar) -> approval -> REAL-MODE send through a MOCK SMTP server -> supplier reply email in
+        inbox/ -> draft quote -> a person confirms -> PO -> shipped -> late alert -> partial receipt -> full receipt
+        -> measured lead time fed back into planning
+  Nothing leaves the machine: the "SMTP server" is an object in this script.
 
   python run_demo.py --db smart_supply_chain_simulation_v5_recovered_review1.db
   python run_demo.py --db <file>.db --keep work.db      # also keep the working copy to inspect
@@ -14,6 +16,7 @@ if hasattr(sys.stdout, "reconfigure"):  # Windows consoles default to cp1252; Ar
 
 import json
 
+import ops
 import quotes
 import rfq
 import tracking
@@ -21,6 +24,11 @@ import workflow as wf
 from agent import ReplenishmentAgent, format_report
 from config import Config, _load_opt
 from mailer import Mailer
+from email.message import EmailMessage
+from email.utils import format_datetime
+from datetime import datetime, timezone
+
+from notify import Notifier
 from sender import RFQSender
 
 BUYER, MANAGER, FINANCE, WAREHOUSE = "sara_buyer", "omar_procurement_manager", "fatma_finance", "wael_warehouse"
@@ -37,6 +45,30 @@ def refused(fn, *a, **k):
         print(f"  REFUSED ({type(e).__name__}): {e}")
         return
     raise SystemExit("a rule did NOT refuse; stopping the demo")
+
+
+class MockSMTP:
+    """Plays the company mail server: accepts the login and the message, keeps it, sends nothing anywhere."""
+    received = []
+
+    def __init__(self, host, port):
+        print(f"  [mock SMTP {host}:{port}] connection opened")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def starttls(self, context=None):
+        pass
+
+    def login(self, user, pw):
+        print(f"  [mock SMTP] login as {user} (password read from the environment, never printed)")
+
+    def send_message(self, m):
+        MockSMTP.received.append(m)
+        print(f"  [mock SMTP] accepted: To {m['To']} | Subject {m['Subject']} | Message-ID {m['Message-ID']}")
 
 
 def sha256(path):
@@ -67,7 +99,8 @@ def main():
     day = lambda n: (d0 + timedelta(days=n)).isoformat()
     mailer = Mailer(messaging)
     sender = RFQSender(messaging, mailer)
-    print(f"Data as of {ag.as_of}. RFQ send mode: {sender.mode} (nothing leaves the machine).")
+    print(f"Data as of {ag.as_of}. RFQ send mode: {sender.mode} for most RFQs, one real-mode send through a MOCK "
+          "SMTP server (nothing leaves the machine).")
 
     step(1, "Before any stock exists, the agent must NOT order (stock is unknown, not zero)")
     r0 = ag.run()
@@ -96,17 +129,31 @@ def main():
     refused(rfq.send_rfq, ag.con, rid, BUYER, sender)
     refused(rfq.approve_rfq, ag.con, rid, ag.cfg.agent_actor)
 
-    step(6, "APPROVAL, edit after approval voids it, re-approval, SIMULATED send, second send refused")
+    step(6, "APPROVAL, edit after approval voids it, re-approval, REAL-MODE send (mock SMTP), second send refused")
+    supplier_email = "quotes@supplier-demo.invalid"
+    rfq.add_contact(ag.con, ag.env_id, r["supplier_id"], "email", supplier_email, r["language"], MANAGER)
+    print(f"  {MANAGER} checked the supplier's email by phone and recorded it as VERIFIED: {supplier_email}")
     rfq.approve_rfq(ag.con, rid, MANAGER)
     print(f"  approved by {MANAGER}")
-    st = rfq.edit_rfq(ag.con, rid, BUYER, {"body_en": r["body_en"].replace("Best regards,", "Kind regards,")})
-    print(f"  {BUYER} edited the English text -> status {st} (approval void)")
+    st = rfq.edit_rfq(ag.con, rid, BUYER, {"channel": "email", "recipient": supplier_email})
+    print(f"  {BUYER} changed the recipient to the verified email -> status {st} (approval void)")
     refused(rfq.send_rfq, ag.con, rid, BUYER, sender)
     refused(rfq.approve_rfq, ag.con, rid, BUYER)                       # the editor cannot approve their own edit
     rfq.approve_rfq(ag.con, rid, MANAGER)
-    out = rfq.send_rfq(ag.con, rid, BUYER, sender, sent_on=day(0))
-    print(f"  sent: mode={out['mode']}  {out['note']}")
-    refused(rfq.send_rfq, ag.con, rid, BUYER, sender)
+    os.environ.setdefault("DEMO_SMTP_PASSWORD", "demo-only")
+    smtp_cfg = dict(messaging, send_mode="smtp", from_address="procurement@factory-demo.invalid",
+                    reply_to="procurement@factory-demo.invalid", recipient_allowlist=["@supplier-demo.invalid"],
+                    allow_send_in_sandbox=True, send_pause_seconds=0,
+                    smtp=dict(host="smtp.factory-demo.invalid", port=587, user="procurement@factory-demo.invalid",
+                              password_env="DEMO_SMTP_PASSWORD", starttls=True))
+    real = RFQSender(smtp_cfg, mailer, smtp_factory=MockSMTP, contacts=ag.cfg.contacts, environment=ag.cfg.environment)
+    print("  kill switch ON (send_enabled false):")
+    refused(rfq.send_rfq, ag.con, rid, BUYER, RFQSender(dict(smtp_cfg, send_enabled=False), mailer,
+                                                        smtp_factory=MockSMTP, environment=ag.cfg.environment))
+    out = rfq.send_rfq(ag.con, rid, BUYER, real, sent_on=day(0))
+    sent_msg = MockSMTP.received[-1]
+    print(f"  sent: mode={out['mode']}  {out['note']}. One email, Arabic and English, Reply-To {sent_msg['Reply-To']}")
+    refused(rfq.send_rfq, ag.con, rid, BUYER, real)
     for i in ids:                                                     # the other RFQs, same steps, quietly
         if i != rid:
             rfq.approve_rfq(ag.con, i, MANAGER)
@@ -133,17 +180,35 @@ def main():
     print(f"  quote entered: {mat} needs sourcing before: {mat in before}, after: {mat in after} "
           f"({len(before)} -> {len(after)} materials need sourcing)")
 
-    step(8, "QUOTE ENTERED by the buyer from the supplier's reply; units are checked")
+    step(8, "SUPPLIER REPLIES BY EMAIL: the agent reads the inbox, matches the reply, makes a DRAFT quote; "
+            "a person confirms")
     lines = quotes.rfq_lines(ag.con, rid)
     bad = lines[0]
     refused(quotes.enter_quote, ag.con, rid, BUYER, [dict(rfq_line_id=bad["rfq_line_id"], price_egp=10,
                                                           per="piece" if bad["unit"] == "g" else "kg")])
-    qid = quotes.enter_quote(ag.con, rid, BUYER, [dict(rfq_line_id=l["rfq_line_id"],
-                                                       price_egp=88.0 if l["unit"] == "g" else 1.15,
-                                                       per="kg" if l["unit"] == "g" else "piece", moq=10,
-                                                       lead_time_days=6, promised_delivery_date=day(8),
-                                                       valid_until=day(30)) for l in lines],
-                             received_on=day(2), source_note="email reply, typed in")
+    reply = EmailMessage()                                           # the supplier answers our email (no RFQ number
+    reply["From"], reply["To"] = supplier_email, "procurement@factory-demo.invalid"   # in the subject: matched by
+    reply["Subject"], reply["Message-ID"] = "Re: our prices", "<reply-1@supplier-demo.invalid>"   # In-Reply-To)
+    reply["In-Reply-To"] = reply["References"] = sent_msg["Message-ID"]
+    reply["Date"] = format_datetime(datetime.fromisoformat(day(2) + "T10:00:00").replace(tzinfo=timezone.utc))
+    reply.set_content("Dear team,\nOur offer:\n" + "\n".join(
+        f"{l['material']} | EGP {88.0 if l['unit'] == 'g' else 1.15} per {'kg' if l['unit'] == 'g' else 'piece'} | "
+        f"MOQ 10 {'kg' if l['unit'] == 'g' else 'pcs'} | 6 days | valid {day(30)}" for l in lines) + "\nRegards")
+    os.makedirs(messaging["inbox_dir"], exist_ok=True)
+    with open(os.path.join(messaging["inbox_dir"], "reply-1.eml"), "wb") as f:
+        f.write(bytes(reply))
+    notifier = Notifier(ag.con, mailer, messaging)
+    for line in ops.poll_inbox(ag, mailer, notifier):
+        print("  inbox:", line)
+    q = ag.con.execute("SELECT quote_id, status, confidence FROM ext_quotes WHERE rfq_id=? ORDER BY quote_id DESC",
+                       (rid,)).fetchone()
+    qid = q["quote_id"]
+    print(f"  quote {qid}: status {q['status']} (draft), confidence {q['confidence']}; offers usable for a PO now: "
+          f"{len(quotes.offers(ag.con, pr_id))}")
+    refused(quotes.decide, ag.con, qid, ag.cfg.agent_actor)          # the agent cannot confirm its own reading
+    quotes.decide(ag.con, qid, BUYER)
+    print(f"  {BUYER} checked the reply and CONFIRMED quote {qid}; offers usable for a PO now: "
+          f"{len(quotes.offers(ag.con, pr_id))}")
     for d in quotes.compare_material(ag.con, ag.env_id, top.material, ag.today):
         print(f"  {d['material']}: {d['supplier_id']} EGP {d['price_egp_per_unit']:,.2f} per {d['price_unit']}, "
               f"lead {d['lead_days']} d, valid until {d['valid_until']}, age {d['age_days']} d")

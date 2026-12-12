@@ -14,3 +14,5 @@ lxml>=5.0
 # playwright>=1.45
 # optional, only for LLM rewriting of messages and LLM quote extraction:
 # anthropic>=0.30
+pypdf
+python-multipart

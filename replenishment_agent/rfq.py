@@ -1,7 +1,8 @@
 """Requests for quotation (RFQ): supplier websites show no prices, so we ask.
 
 Flow (rules live in workflow.py):
-  draft -> pending_approval -> approved -> sent -> quote_received | no_response | declined | cancelled
+  draft -> pending_approval -> approved -> sent -> quote_received | replied_needs_review | no_response | declined
+                                                  | bounced | cancelled
   * create_rfqs: one RFQ per supplier who can supply the lines of a purchase request
       (suppliers from purchase history + website matches a person confirmed). English AND Arabic text.
   * create_sourcing_rfqs: materials with NO purchase history ("needs sourcing"); a person picks the suppliers.
@@ -9,6 +10,8 @@ Flow (rules live in workflow.py):
   * approve_rfq: a person other than the creator / editor approves the exact text (message hash stored).
   * send_rfq: only when approved and the text is unchanged; simulated / mailto / smtp (sender.py). Never twice.
   * followups: no reply after policy rfq_followup_days -> no_response + a reminder DRAFT that needs approval.
+  * redo: a bounced (or no-response) RFQ is never re-sent; redo makes a NEW RFQ (new number, optionally a corrected
+    address) that needs a new approval.
 An RFQ asks for prices; it never states one and does not commit us to buy.
 """
 from __future__ import annotations
@@ -70,7 +73,8 @@ def contact_for(con, env_id, supplier_id, json_contacts: dict) -> dict:
     if channel == "email" and not c.get("email"):
         channel = "manual"
     recipient = c.get("email") if channel == "email" else (c.get("form_url") or c.get("website") or c.get("phone"))
-    return dict(channel=channel, recipient=recipient or None, language=c.get("language", "en"), verified_by=None)
+    return dict(channel=channel, recipient=recipient or None, language=c.get("language", "en"),
+                verified_by=c.get("verified_by") or None)
 
 
 # ------------------------------------------------------------------ who to ask
@@ -225,9 +229,19 @@ def create_sourcing_rfqs(con, env_id, items: list[dict], suppliers: list[str], a
 
 
 # ------------------------------------------------------------------ human steps
+def line_names(con, rfq_id) -> list[str]:
+    """Our material names and the supplier's own product names / codes on this RFQ (allowed in the text)."""
+    out = []
+    for l in con.execute("SELECT material, supplier_product_name, supplier_product_code FROM ext_rfq_lines "
+                         "WHERE rfq_id=?", (rfq_id,)):
+        out += [x for x in l if x]
+    return out
+
+
 def edit_rfq(con, rfq_id, by, changes: dict) -> str:
     by = wf.require_human(by, "edit")
-    return wf.rfq_edit(con, rfq_id, by, changes, validate=drafter.check_rfq_text)
+    names = line_names(con, rfq_id)
+    return wf.rfq_edit(con, rfq_id, by, changes, validate=lambda t, lang: drafter.check_rfq_text(t, lang, names))
 
 
 def approve_rfq(con, rfq_id, by, note="approved to send"):
@@ -248,38 +262,77 @@ def approve_batch(con, rfq_ids, by, note="approved in a batch") -> list[dict]:
 
 
 def send_batch(con, rfq_ids, by, sender, sent_on=None) -> list[dict]:
-    """Send every APPROVED RFQ of the list (emails go out / WhatsApp links come back). Refusals are reported."""
-    out = []
+    """Send every APPROVED RFQ of the list. Each RFQ passes every rule on its own; a refusal or failure is reported
+    and the batch continues. Between real emails the sender pauses send_pause_seconds.
+    result status: sent | manual_pending | refused (a rule, nothing left) | failed (mail server, nothing marked sent)"""
+    from sender import SendFailed
+    out, real = [], 0
     for i in rfq_ids:
+        if real and getattr(sender, "mode", "") == "smtp" and getattr(sender, "pause_seconds", 0) > 0:
+            sender.sleep(sender.pause_seconds)
         try:
-            out.append(dict(send_rfq(con, i, by, sender, sent_on), ok=True))
+            res = send_rfq(con, i, by, sender, sent_on)
+            real += res.get("mode") == "smtp"
+            out.append(dict(res, ok=True))
+        except SendFailed as e:
+            out.append(dict(rfq_id=i, ok=False, status="failed", error=str(e)))
         except WorkflowError as e:
-            out.append(dict(rfq_id=i, ok=False, error=str(e)))
+            out.append(dict(rfq_id=i, ok=False, status="refused", error=str(e)))
+        except Exception as e:                                       # unexpected: report it, keep going
+            out.append(dict(rfq_id=i, ok=False, status="failed", error=f"{type(e).__name__}: {e}"))
     return out
 
 
 def send_rfq(con, rfq_id, by, sender, sent_on=None) -> dict:
-    """Gate (workflow) -> text check -> deliver (sender) -> mark sent. Returns what happened.
+    """Gate (workflow) -> text check (both languages) -> deliver (sender) -> mark sent. Returns what happened.
     sender: sender.RFQSender (a v2 Mailer is wrapped in one)."""
     from sender import RFQSender
     if not isinstance(sender, RFQSender):
         sender = RFQSender(getattr(sender, "cfg", {}), sender)
     r = wf.rfq_send_gate(con, rfq_id, by)
-    problems = drafter.check_rfq_text(r["body"], r["language"])
-    if problems:
-        raise InvalidInput(f"{r['rfq_number']} text refused: " + "; ".join(problems))
-    out = sender.deliver(con, r)
+    for lang in ("en", "ar"):
+        body = r[f"body_{lang}"] or (r["body"] if r["language"] == lang else None)
+        problems = drafter.check_rfq_text(body, lang, line_names(con, rfq_id)) if body else []
+        if problems:
+            raise InvalidInput(f"{r['rfq_number']} {lang} text refused: " + "; ".join(problems))
+    out = sender.deliver(con, r, by=wf.require_human(by, "send"))
     if out["status"] == "sent":
-        wf.rfq_mark_sent(con, rfq_id, by, out["mode"], out["to"], sent_on, out["note"])
+        wf.rfq_mark_sent(con, rfq_id, by, out["mode"], out["to"], sent_on, out["note"], message_id=out.get("message_id"))
     out.update(rfq_id=rfq_id, rfq_number=r["rfq_number"], rfq_status=wf.get_rfq(con, rfq_id)["status"])
     return out
 
 
 def mark_sent(con, rfq_id, by, note="submitted manually on the supplier website / by phone", sent_on=None):
+    """A person sent it outside the agent (web form, phone), or checked the Sent folder after an unfinished send."""
     r = wf.get_rfq(con, rfq_id)
     if not wf.rfq_hash_unchanged(r):
         wf.rfq_send_gate(con, rfq_id, by)            # voids the approval and raises
-    wf.rfq_mark_sent(con, rfq_id, by, "manual", r["recipient"], sent_on, note)
+    mode = "smtp" if r["send_started_at_utc"] else "manual"
+    wf.rfq_mark_sent(con, rfq_id, by, mode, r["recipient"], sent_on, note, message_id=r["message_id"])
+
+
+def redo(con, rfq_id, by, recipient=None, channel=None, today=None, reply_days=3) -> int:
+    """Bounced / no-response RFQ -> a NEW RFQ with the same lines (optionally a corrected address), pending approval.
+    The old one is never re-sent."""
+    by = wf.require_human(by, "redo an RFQ")
+    r = wf.get_rfq(con, rfq_id)
+    if r["status"] not in ("bounced", "no_response"):
+        raise WorkflowError(f"RFQ {r['rfq_number']} is {r['status']}; only a bounced or unanswered RFQ is redone")
+    items = [dict(material=l["material"], stock_item_id=l["stock_item_id"], unit=l["unit"], qty=l["qty_base_units"],
+                  needed_by=l["needed_by"], pr_line_id=l["purchase_request_line_id"])
+             for l in con.execute("SELECT * FROM ext_rfq_lines WHERE rfq_id=?", (rfq_id,))]
+    contact = dict(channel=channel or r["channel"], recipient=recipient or r["recipient"], language=r["language"])
+    if contact["channel"] == "email" and not EMAIL.match(contact["recipient"] or ""):
+        raise InvalidInput(f"not an email address: {contact['recipient']}")
+    new = _insert(con, r["environment_id"], r["supplier_id"], r["purchase_request_id"], items, by, contact,
+                  r["purpose"] if r["purpose"] != "reminder" else "replenishment", reply_days,
+                  today or date.today().isoformat(), None, submit=False)
+    wf.rfq_submit(con, new, by, f"redo of {r['rfq_number']} ({r['status']}"
+                                + (f": {r['bounce_reason']}" if r["bounce_reason"] else "") + "); needs approval")
+    if r["status"] == "bounced":
+        with tx(con):
+            wf._rfq_move(con, r, "cancelled", by, f"replaced by a new RFQ #{new}")
+    return new
 
 
 def cancel_rfq(con, rfq_id, by, reason="cancelled"):

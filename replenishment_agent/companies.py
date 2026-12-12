@@ -172,6 +172,19 @@ def contact(r) -> dict:
     return dict(channel="manual", recipient=r["phone"], language="ar")
 
 
+def verify(con, env_id, company_id, by):
+    """A person checked the company and its contact details (source page / phone call) and vouches for them.
+    Only verified companies can receive a real email (sender.py)."""
+    import workflow as wf
+    by = wf.require_human(by, "verify a company")
+    r = con.execute("SELECT 1 FROM ext_companies WHERE company_id=? AND environment_id=?", (company_id, env_id)).fetchone()
+    if r is None:
+        raise NotFound(f"company {company_id} not found")
+    with tx(con):
+        con.execute("UPDATE ext_companies SET verified_by=?, verified_at_utc=?, updated_by=?, updated_at_utc=? "
+                    "WHERE company_id=?", (by, now_utc(), by, now_utc(), company_id))
+
+
 # ------------------------------------------------------------------ business directories
 def load_directories() -> dict:
     p = os.path.join(HERE, "directories.json")
